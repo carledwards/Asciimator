@@ -4,6 +4,8 @@ import { Layer } from '../document/Layer';
 import { eventBus, Events } from '../core/EventBus';
 import { UndoRedoManager } from '../state/UndoRedoManager';
 import { LayerStructureCommand } from '../state/Command';
+import type { BoxShape } from '../core/types';
+import { shapeKind, KIND_NAMES } from '../document/ShapeGeometry';
 
 type VisualEntry =
   | { type: 'groupHeader'; group: LayerGroup }
@@ -24,6 +26,12 @@ export class LayerPanel {
   private draggedVisualIndex: number = -1;
   private activeGroupId: string | null = null;
   private dragHintEl: HTMLElement | null = null;
+  /** Layers whose box list is collapsed (expanded by default) */
+  private collapsedLayers = new Set<string>();
+  private selectedShapeId: string | null = null;
+  private draggedShape: { layerId: string; shapeId: string } | null = null;
+  /** Rows are rebuilt on select, so the browser's dblclick can't be relied on: track clicks ourselves */
+  private lastShapeClick: { id: string; time: number } | null = null;
 
   setLayerManager(layerManager: LayerManager): void {
     this.layerManager = layerManager;
@@ -49,6 +57,13 @@ export class LayerPanel {
       this.activeGroupId = null;
       this.render();
     });
+    eventBus.on<BoxShape | null>(Events.SHAPE_SELECTED, (shape) => {
+      const id = shape?.id ?? null;
+      if (id === this.selectedShapeId) return;
+      this.selectedShapeId = id;
+      this.render();
+    });
+    eventBus.on(Events.SHAPES_CHANGED, () => this.render());
     document.addEventListener('click', (e) => this.handleDocumentClick(e));
   }
 
@@ -221,6 +236,9 @@ export class LayerPanel {
         list.appendChild(this.renderGroupHeader(entry.group, vi, entries, list));
       } else {
         list.appendChild(this.renderLayerItem(entry.layer, entry.arrayIndex, vi, activeId, entries, list));
+        if (entry.layer.shapes.length > 0 && !this.collapsedLayers.has(entry.layer.id)) {
+          this.renderShapeRows(entry.layer, list);
+        }
       }
     }
 
@@ -480,11 +498,12 @@ export class LayerPanel {
       {
         label: 'Rename group',
         onClick: () => {
-          const newName = prompt('Rename group:', group.name);
-          if (!newName) return;
-          this.runLayerMutation('Rename group', () => {
-            this.layerManager.renameGroup(group.id, newName);
-          });
+          // Edit the name in place (the menu closes first, then the field opens)
+          setTimeout(() => this.startInlineRename(name, group.name, (newName) => {
+            this.runLayerMutation('Rename group', () => {
+              this.layerManager.renameGroup(group.id, newName);
+            });
+          }), 0);
         },
       },
       {
@@ -592,6 +611,22 @@ export class LayerPanel {
     });
     item.appendChild(lockBtn);
 
+    const boxCount = layer.shapes.length;
+    if (boxCount > 0) {
+      const collapsed = this.collapsedLayers.has(layer.id);
+      const toggle = document.createElement('button');
+      toggle.className = 'layer-shapes-toggle';
+      toggle.textContent = collapsed ? '▸' : '▾';
+      toggle.title = collapsed ? 'Show shapes' : 'Hide shape list';
+      toggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (collapsed) this.collapsedLayers.delete(layer.id);
+        else this.collapsedLayers.add(layer.id);
+        this.render();
+      });
+      item.appendChild(toggle);
+    }
+
     const name = document.createElement('span');
     name.className = 'layer-name';
     name.textContent = layer.name;
@@ -609,15 +644,31 @@ export class LayerPanel {
     });
     item.appendChild(name);
 
+    if (boxCount > 0 && this.collapsedLayers.has(layer.id)) {
+      const count = document.createElement('span');
+      count.className = 'layer-shapes-count';
+      count.textContent = `${boxCount} shape${boxCount === 1 ? '' : 's'}`;
+      item.appendChild(count);
+    }
+
+    // Accept a box dragged from another layer's list: it goes on top of this layer's boxes
+    item.addEventListener('drop', (e) => {
+      if (!this.draggedShape) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.moveShape(this.draggedShape, layer.id, layer.shapes.length);
+    });
+
     item.appendChild(this.createRowMenu([
       {
         label: 'Rename layer',
         onClick: () => {
-          const newName = prompt('Rename layer:', layer.name);
-          if (!newName) return;
-          this.runLayerMutation('Rename layer', () => {
-            this.layerManager.renameLayer(layer.id, newName);
-          });
+          // Edit the name in place (the menu closes first, then the field opens)
+          setTimeout(() => this.startInlineRename(name, layer.name, (newName) => {
+            this.runLayerMutation('Rename layer', () => {
+              this.layerManager.renameLayer(layer.id, newName);
+            });
+          }), 0);
         },
       },
       {
@@ -638,6 +689,10 @@ export class LayerPanel {
           });
         },
       },
+      ...(layer.shapes.length > 0 ? [{
+        label: 'Convert shapes to characters',
+        onClick: () => eventBus.emit(Events.SHAPES_FLATTEN, { layerId: layer.id, shapeIds: layer.shapes.map(sh => sh.id) }),
+      }] : []),
       {
         label: 'Delete layer',
         danger: true,
@@ -687,6 +742,173 @@ export class LayerPanel {
     });
 
     return item;
+  }
+
+  // === Boxes listed under their layer ===
+
+  /** Change boxes as one undoable step (covers moves between layers too). */
+  private mutateShapes(description: string, mutate: () => void): void {
+    this.runLayerMutation(description, mutate);
+    eventBus.emit(Events.SHAPES_CHANGED, null);
+    eventBus.emit(Events.DOCUMENT_CHANGED, null);
+    eventBus.emit(Events.RENDER_REQUEST, null);
+  }
+
+  /** Move a box to position `index` (bottom = 0) in a layer's list, possibly a different layer. */
+  private moveShape(from: { layerId: string; shapeId: string }, toLayerId: string, index: number): void {
+    const source = this.layerManager.getLayerById(from.layerId);
+    const target = this.layerManager.getLayerById(toLayerId);
+    if (!source || !target) return;
+    if (this.layerManager.isLayerEffectivelyLocked(source) || this.layerManager.isLayerEffectivelyLocked(target)) return;
+    const fromIdx = source.shapes.findIndex(s => s.id === from.shapeId);
+    if (fromIdx < 0) return;
+    this.mutateShapes(source === target ? 'Reorder shape' : 'Move shape to layer', () => {
+      const [shape] = source.shapes.splice(fromIdx, 1);
+      let at = index;
+      if (source === target && fromIdx < index) at -= 1;
+      target.shapes.splice(Math.max(0, Math.min(target.shapes.length, at)), 0, shape);
+    });
+    this.draggedShape = null;
+    eventBus.emit(Events.SHAPE_SELECT_REQUEST, { layerId: toLayerId, shapeId: from.shapeId });
+  }
+
+  /** One row per box (topmost first), then a "Drawing" row for the layer's own characters. */
+  private renderShapeRows(layer: Layer, list: HTMLElement): void {
+    const shapes = layer.shapes;
+    for (let i = shapes.length - 1; i >= 0; i--) {
+      const shape = shapes[i];
+      const noun = KIND_NAMES[shapeKind(shape)].toLowerCase();
+      const row = document.createElement('div');
+      row.className = 'layer-shape-row';
+      if (shape.id === this.selectedShapeId) row.classList.add('active');
+      if (shape.hidden) row.classList.add('hidden-shape');
+      row.draggable = true;
+
+      const vis = document.createElement('button');
+      vis.className = 'layer-vis-btn';
+      vis.textContent = shape.hidden ? '○' : '👁';
+      vis.title = shape.hidden ? `Show ${noun}` : `Hide ${noun}`;
+      vis.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.mutateShapes(shape.hidden ? `Show ${noun}` : `Hide ${noun}`, () => { shape.hidden = !shape.hidden; });
+      });
+      row.appendChild(vis);
+
+      const lock = document.createElement('button');
+      lock.className = 'layer-lock-btn';
+      lock.textContent = shape.locked ? '🔒' : '🔓';
+      lock.title = shape.locked ? `Unlock ${noun}` : `Lock ${noun} (can't be picked on the canvas)`;
+      lock.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.mutateShapes(shape.locked ? `Unlock ${noun}` : `Lock ${noun}`, () => { shape.locked = !shape.locked; });
+      });
+      row.appendChild(lock);
+
+      const icon = document.createElement('span');
+      icon.className = 'layer-shape-icon';
+      const kind = shapeKind(shape);
+      const lineIcon = shape.style === 'double' ? '═' : shape.style === 'char' ? shape.char : '─';
+      icon.textContent = kind === 'text' ? 'T' : kind === 'ellipse' ? '◯' : kind === 'line' ? lineIcon
+        : shape.style === 'double' ? '╔' : shape.style === 'char' ? shape.char : '┌';
+      icon.title = KIND_NAMES[kind];
+      row.appendChild(icon);
+
+      const label = shape.name ?? KIND_NAMES[shapeKind(shape)];
+      const name = document.createElement('span');
+      name.className = 'layer-name';
+      name.textContent = label;
+      row.appendChild(name);
+
+      const size = document.createElement('span');
+      size.className = 'layer-shapes-count';
+      size.textContent = `${shape.w}×${shape.h}`;
+      row.appendChild(size);
+
+      const rename = () => this.startInlineRename(name, label, (newName) => {
+        this.mutateShapes(`Rename ${noun}`, () => { shape.name = newName; });
+      });
+
+      row.appendChild(this.createRowMenu([
+        { label: `Rename ${noun}`, onClick: rename },
+        {
+          label: 'Convert to characters',
+          onClick: () => eventBus.emit(Events.SHAPES_FLATTEN, { layerId: layer.id, shapeIds: [shape.id] }),
+        },
+        {
+          label: `Delete ${noun}`,
+          danger: true,
+          onClick: () => this.mutateShapes(`Delete ${noun}`, () => {
+            layer.shapes = layer.shapes.filter(s => s.id !== shape.id);
+          }),
+        },
+      ]));
+
+      row.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('button, summary, details, input')) return;
+        const now = Date.now();
+        const isDouble = this.lastShapeClick?.id === shape.id && now - this.lastShapeClick.time < 400;
+        this.lastShapeClick = { id: shape.id, time: now };
+        if (isDouble) {
+          this.lastShapeClick = null;
+          rename();
+          return;
+        }
+        if (shape.hidden || shape.locked) {
+          this.selectLayer(layer.id);
+          return;
+        }
+        eventBus.emit(Events.SHAPE_SELECT_REQUEST, { layerId: layer.id, shapeId: shape.id });
+      });
+
+      // Drag to reorder, or onto another layer to move it there
+      row.addEventListener('dragstart', (e) => {
+        e.stopPropagation();
+        this.draggedShape = { layerId: layer.id, shapeId: shape.id };
+        row.classList.add('dragging');
+        e.dataTransfer!.effectAllowed = 'move';
+        e.dataTransfer!.setData('text/plain', shape.id);
+      });
+      row.addEventListener('dragend', () => {
+        this.draggedShape = null;
+        row.classList.remove('dragging');
+        list.querySelectorAll('.layer-shape-row').forEach(el => el.classList.remove('drop-above', 'drop-below'));
+      });
+      row.addEventListener('dragover', (e) => {
+        if (!this.draggedShape) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = row.getBoundingClientRect();
+        const above = e.clientY < rect.top + rect.height / 2;
+        row.classList.toggle('drop-above', above);
+        row.classList.toggle('drop-below', !above);
+      });
+      row.addEventListener('dragleave', () => row.classList.remove('drop-above', 'drop-below'));
+      row.addEventListener('drop', (e) => {
+        if (!this.draggedShape) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = row.getBoundingClientRect();
+        const above = e.clientY < rect.top + rect.height / 2;
+        // Rows are listed top-first, so "above" this row means a higher index
+        this.moveShape(this.draggedShape, layer.id, above ? i + 1 : i);
+      });
+
+      list.appendChild(row);
+    }
+
+    const drawing = document.createElement('div');
+    drawing.className = 'layer-shape-row layer-drawing-row';
+    drawing.title = 'This layer\'s characters (pencil, text, lines…). Boxes always sit above them.';
+    const dIcon = document.createElement('span');
+    dIcon.className = 'layer-shape-icon';
+    dIcon.textContent = '✎';
+    drawing.appendChild(dIcon);
+    const dName = document.createElement('span');
+    dName.className = 'layer-name';
+    dName.textContent = 'Drawing';
+    drawing.appendChild(dName);
+    drawing.addEventListener('click', () => this.selectLayer(layer.id));
+    list.appendChild(drawing);
   }
 
   private createRowMenu(actions: MenuAction[]): HTMLElement {

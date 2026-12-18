@@ -1,11 +1,14 @@
 import { CompositeBuffer } from '../rendering/CompositeBuffer';
 import { getPaletteColor } from '../core/DosColors';
 import { ExportRegion } from './ExportPlainText';
+import { glyphRects } from './GlyphShapes';
 
 export async function exportPNG(
   buffer: CompositeBuffer,
   region?: ExportRegion,
   includeBackgrounds: boolean = true,
+  /** Fill the whole image with this color first (otherwise empty cells stay transparent) */
+  backgroundFill?: string,
 ): Promise<Blob> {
   const cells = buffer.flatten();
   const transparencyMap = buffer.getTransparencyMap();
@@ -26,6 +29,10 @@ export async function exportPNG(
 
   // Start transparent; explicit cell backgrounds are drawn per-cell below.
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (backgroundFill) {
+    ctx.fillStyle = backgroundFill;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
 
   const fontSize = Math.floor(charH * 0.75);
   ctx.font = `bold ${fontSize}px "Courier New", "Consolas", monospace`;
@@ -51,7 +58,17 @@ export async function exportPNG(
       const ch = cell.char || ' ';
       if (ch !== ' ') {
         ctx.fillStyle = getPaletteColor(cell.attributes.foreground);
-        ctx.fillText(ch, px, py + textY);
+        const rects = glyphRects(ch, charW, charH);
+        if (rects) {
+          // Lines and blocks as solid shapes, so boxes don't come out dashed
+          for (const r of rects) {
+            ctx.globalAlpha = r.alpha;
+            ctx.fillRect(px + r.x, py + r.y, r.w, r.h);
+          }
+          ctx.globalAlpha = 1;
+        } else {
+          ctx.fillText(ch, px, py + textY);
+        }
       }
     }
   }

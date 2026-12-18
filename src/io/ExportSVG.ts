@@ -1,6 +1,7 @@
 import { CompositeBuffer } from '../rendering/CompositeBuffer';
 import { getPaletteColor } from '../core/DosColors';
 import { ExportRegion } from './ExportPlainText';
+import { glyphRects } from './GlyphShapes';
 
 function escapeXml(text: string): string {
   return text
@@ -15,6 +16,8 @@ export function exportSVG(
   buffer: CompositeBuffer,
   region?: ExportRegion,
   includeBackgrounds: boolean = true,
+  /** Fill the whole image with this color first (otherwise empty cells stay transparent) */
+  backgroundFill?: string,
 ): string {
   const cells = buffer.flatten();
   const transparencyMap = buffer.getTransparencyMap();
@@ -52,7 +55,15 @@ export function exportSVG(
       }
 
       const ch = cell.char || ' ';
-      if (ch !== ' ') {
+      const rects = ch !== ' ' ? glyphRects(ch, charW, charH) : null;
+      if (rects) {
+        // Lines and blocks as solid shapes, so boxes don't come out dashed
+        const fill = getPaletteColor(cell.attributes.foreground);
+        for (const r of rects) {
+          const opacity = r.alpha < 1 ? ` fill-opacity="${r.alpha}"` : '';
+          glyphs.push(`<rect x="${rx + r.x}" y="${ry + r.y}" width="${r.w}" height="${r.h}" fill="${fill}"${opacity}/>`);
+        }
+      } else if (ch !== ' ') {
         glyphs.push(
           `<text x="${rx}" y="${ry + textY}" fill="${getPaletteColor(cell.attributes.foreground)}">${escapeXml(ch)}</text>`
         );
@@ -62,6 +73,7 @@ export function exportSVG(
 
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgW} ${svgH}" width="${svgW}" height="${svgH}">`,
+    ...(backgroundFill ? [`<rect width="100%" height="100%" fill="${backgroundFill}"/>`] : []),
     `<g font-family="'Courier New','Consolas',monospace" font-size="${fontSize}" font-weight="700">`,
     ...bgRects,
     ...glyphs,

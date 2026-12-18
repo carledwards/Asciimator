@@ -14,9 +14,13 @@ import { CanvasSizeDialog } from './CanvasSizeDialog';
 import { justifyHorizontal, justifyVertical } from '../tools/JustifyAction';
 import { CellChangeCommand, CellChange } from '../state/Command';
 import { TabManager } from '../state/TabManager';
+import { showToast } from './Toast';
+import { showInfoDialog, shortcutTable } from './InfoDialog';
 
 interface MenuItem {
   label: string;
+  /** A divider line between groups of items */
+  separator?: boolean;
   action?: () => void;
   shortcut?: string;
   submenu?: MenuItem[];
@@ -28,6 +32,10 @@ interface MenuConfig {
 }
 
 type BackdropMode = 'solid' | 'checker';
+
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = IS_MAC ? '⌘' : 'Ctrl+';
+const SHIFT = IS_MAC ? '⇧' : 'Shift+';
 
 export class MenuBar {
   private element: HTMLElement;
@@ -49,7 +57,7 @@ export class MenuBar {
     this.element = document.createElement('div');
     this.element.className = 'menu-bar';
     container.appendChild(this.element);
-    this.exportDialog = new ExportDialog(doc, compositeBuffer);
+    this.exportDialog = new ExportDialog(doc, compositeBuffer, () => this.tabName());
     this.replaceColorsDialog = new ReplaceColorsDialog();
     this.canvasSizeDialog = new CanvasSizeDialog();
     this.render();
@@ -59,10 +67,23 @@ export class MenuBar {
 
   setDocument(doc: Document): void {
     this.doc = doc;
-    this.exportDialog = new ExportDialog(doc, this.compositeBuffer);
+    this.exportDialog = new ExportDialog(doc, this.compositeBuffer, () => this.tabName());
+  }
+
+  private tabName(): string {
+    return this.tabManager?.getActiveSession().name ?? 'drawing';
   }
 
   private setupClickOutside(): void {
+    // Esc closes an open menu
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !this.openMenu) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.openMenu = null;
+      this.render();
+    }, true);
+
     // Close menus on click outside
     document.addEventListener('click', (e) => {
       if (!this.element.contains(e.target as Node)) {
@@ -78,24 +99,30 @@ export class MenuBar {
       {
         label: 'File',
         items: [
-          { label: 'New', action: () => this.newDocument(), shortcut: 'Ctrl+N' },
-          { label: 'Canvas Size...', action: () => this.openCanvasSizeDialog() },
           { label: 'New Tab', action: () => this.tabManager?.createTab() },
-          { label: 'Close Tab', action: () => this.closeCurrentTab() },
+          { label: 'Open File...', action: () => this.openFile() },
+          { label: 'Save File...', action: () => this.saveFile() },
+          { label: '', separator: true },
           { label: 'Import Text...', action: () => this.importText() },
           { label: 'Import TypeScript...', action: () => this.importTS() },
-          { label: 'Import JSON...', action: () => this.importJSON() },
           { label: 'Export...', action: () => this.openExportDialog() },
-          { label: 'Save to Browser', action: () => this.saveToBrowser() },
-          { label: 'Load from Browser', action: () => this.loadFromBrowser() },
+          { label: '', separator: true },
+          { label: 'Canvas Size...', action: () => this.openCanvasSizeDialog() },
+          { label: 'Close Tab', action: () => this.closeCurrentTab() },
         ],
       },
       {
         label: 'Edit',
         items: [
-          { label: 'Undo', action: () => eventBus.emit(Events.UNDO, null), shortcut: 'Ctrl+Z' },
-          { label: 'Redo', action: () => eventBus.emit(Events.REDO, null), shortcut: 'Ctrl+Shift+Z' },
-          { label: 'Paste from Clipboard', action: () => this.clipboard.pasteFromSystem(0, 0) },
+          { label: 'Undo', action: () => eventBus.emit(Events.UNDO, null), shortcut: `${MOD}Z` },
+          { label: 'Redo', action: () => eventBus.emit(Events.REDO, null), shortcut: `${MOD}${SHIFT}Z` },
+          { label: '', separator: true },
+          { label: 'Cut', action: () => eventBus.emit(Events.CLIPBOARD_COMMAND, 'cut'), shortcut: `${MOD}X` },
+          { label: 'Copy', action: () => eventBus.emit(Events.CLIPBOARD_COMMAND, 'copy'), shortcut: `${MOD}C` },
+          { label: 'Paste', action: () => eventBus.emit(Events.CLIPBOARD_COMMAND, 'paste'), shortcut: `${MOD}V` },
+          { label: 'Select All', action: () => eventBus.emit(Events.CLIPBOARD_COMMAND, 'selectAll'), shortcut: `${MOD}A` },
+          { label: '', separator: true },
+          { label: 'Convert to Characters', action: () => eventBus.emit(Events.SHAPES_FLATTEN, null) },
           { label: 'Replace Colors...', action: () => this.openReplaceColorsDialog() },
           {
             label: 'Justify',
@@ -126,16 +153,17 @@ export class MenuBar {
               },
             ],
           },
-          { label: 'Zoom In', action: () => this.setZoom(1), shortcut: '+' },
-          { label: 'Zoom Out', action: () => this.setZoom(-1), shortcut: '-' },
-          { label: 'Reset Zoom', action: () => eventBus.emit(Events.ZOOM_CHANGED, 1), shortcut: '0' },
+          { label: 'Zoom In', action: () => eventBus.emit(Events.ZOOM_STEP, 1), shortcut: `${MOD}+` },
+          { label: 'Zoom Out', action: () => eventBus.emit(Events.ZOOM_STEP, -1), shortcut: `${MOD}−` },
+          { label: 'Fit to Window', action: () => eventBus.emit(Events.ZOOM_FIT, null), shortcut: `${MOD}0` },
+          { label: 'Actual Size', action: () => eventBus.emit(Events.ZOOM_CHANGED, 1), shortcut: `${MOD}1` },
         ],
       },
       {
         label: 'Help',
         items: [
           { label: 'Keyboard Shortcuts', action: () => this.showShortcuts() },
-          { label: 'About', action: () => alert('Asciimator v1.0\nASCII Art Editor with DOS-style 16-color palette') },
+          { label: 'About', action: () => showInfoDialog('About Asciimator', 'An editor for ASCII art and box diagrams, with the 16-color DOS palette.\n\nYour work is saved in this browser automatically. Use File ▸ Save File to keep a copy elsewhere.', 400) },
         ],
       },
     ];
@@ -188,6 +216,12 @@ export class MenuBar {
 
   private renderMenuItems(container: HTMLElement, items: MenuItem[]): void {
     for (const item of items) {
+      if (item.separator) {
+        const line = document.createElement('div');
+        line.className = 'menu-separator';
+        container.appendChild(line);
+        continue;
+      }
       const entry = document.createElement('button');
       entry.className = 'menu-entry';
 
@@ -235,7 +269,7 @@ export class MenuBar {
   private justify(alignment: 'left' | 'center' | 'right' | 'top' | 'bottom'): void {
     const sel = this.selectionTool.getSelection();
     if (!sel) {
-      alert('No selection. Use the Selection tool to select a region first.');
+      showToast('Select an area first: use the Select tool and drag over the text to line up.');
       return;
     }
     const layerId = this.doc.layerManager.getActiveLayerId();
@@ -305,19 +339,6 @@ export class MenuBar {
     }
   }
 
-  private newDocument(): void {
-    if (confirm('Create new document? All unsaved changes will be lost.')) {
-      // Clear all layers
-      const layers = this.doc.layerManager.getLayers();
-      for (const layer of layers) {
-        layer.clear();
-      }
-      this.undoManager.clear();
-      eventBus.emit(Events.DOCUMENT_CHANGED, null);
-      eventBus.emit(Events.RENDER_REQUEST, null);
-    }
-  }
-
   private openCanvasSizeDialog(): void {
     this.canvasSizeDialog.show(this.doc.width, this.doc.height, ({ width, height }) => {
       this.doc.resize(width, height);
@@ -338,37 +359,36 @@ export class MenuBar {
     });
   }
 
-  private importJSON(): void {
-    this.openFileDialog('.json', (text) => {
+  /** File ▸ Open: a saved .json drawing opens in a new tab. */
+  private openFile(): void {
+    this.openFileDialog('.json,application/json', (text, fileName) => {
       try {
         const data = JSON.parse(text);
-        if (typeof data.width === 'number' && typeof data.height === 'number') {
-          this.doc.resize(data.width, data.height);
+        if (typeof data?.width !== 'number' || typeof data?.height !== 'number' || !Array.isArray(data?.layers)) {
+          throw new Error('not a drawing');
         }
-        // Load layers from JSON
-        if (data.layers && Array.isArray(data.layers)) {
-          const layer = this.doc.layerManager.getActiveLayer();
-          if (!layer) return;
-          for (const layerData of data.layers) {
-            if (layerData.cells) {
-              for (let y = 0; y < Math.min(layerData.cells.length, this.doc.height); y++) {
-                for (let x = 0; x < Math.min(layerData.cells[y].length, this.doc.width); x++) {
-                  const cell = layerData.cells[y][x];
-                  if (cell) layer.setCell(x, y, cell);
-                }
-              }
-            }
-          }
-          eventBus.emit(Events.DOCUMENT_CHANGED, null);
-          eventBus.emit(Events.RENDER_REQUEST, null);
-        }
+        const name = fileName.replace(/\.json$/i, '').replace(/\.asciimator$/i, '') || 'Opened';
+        this.tabManager?.openTab(name, data);
+        showToast(`Opened ${fileName}`);
       } catch {
-        alert('Failed to parse JSON file.');
+        showToast(`Couldn't open ${fileName}: it isn't an Asciimator drawing.`);
       }
     });
   }
 
-  private openFileDialog(accept: string, callback: (content: string) => void): void {
+  /** File ▸ Save: download the current tab as a .json file you can open later. */
+  private saveFile(): void {
+    const name = (this.tabManager?.getActiveSession().name ?? 'drawing').replace(/[\\/:*?"<>|]+/g, '-');
+    const blob = new Blob([exportJSON(this.doc)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${name}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  private openFileDialog(accept: string, callback: (content: string, fileName: string) => void): void {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = accept;
@@ -376,38 +396,10 @@ export class MenuBar {
       const file = input.files?.[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = () => callback(reader.result as string);
+      reader.onload = () => callback(reader.result as string, file.name);
       reader.readAsText(file);
     });
     input.click();
-  }
-
-  private saveToBrowser(): void {
-    const data = exportJSON(this.doc);
-    localStorage.setItem('asciimator-save', data);
-    alert('Saved to browser storage.');
-  }
-
-  private loadFromBrowser(): void {
-    const data = localStorage.getItem('asciimator-save') ?? localStorage.getItem('asciimator-pro-save');
-    if (!data) {
-      alert('No saved data found.');
-      return;
-    }
-    try {
-      const parsed = JSON.parse(data);
-      if (parsed.layers && Array.isArray(parsed.layers) && parsed.layers.length > 0) {
-        if (typeof parsed.width === 'number' && typeof parsed.height === 'number') {
-          this.doc.resize(parsed.width, parsed.height);
-        }
-        this.doc.layerManager.loadLayers(parsed.layers, parsed.activeLayerId, parsed.groups);
-        this.undoManager.clear();
-        eventBus.emit(Events.DOCUMENT_CHANGED, null);
-        eventBus.emit(Events.RENDER_REQUEST, null);
-      }
-    } catch {
-      alert('Failed to load saved data.');
-    }
   }
 
   private closeCurrentTab(): void {
@@ -433,34 +425,35 @@ export class MenuBar {
     eventBus.emit(Events.CANVAS_BACKDROP_CHANGED, { mode });
   }
 
-  private setZoom(delta: number): void {
-    const current = this.canvasRenderer.getZoom();
-    const newZoom = Math.max(0.5, Math.min(3, current + delta * 0.25));
-    eventBus.emit(Events.ZOOM_CHANGED, newZoom);
-  }
-
   private showShortcuts(): void {
-    const shortcuts = [
-      'P - Pencil tool',
-      'L - Line tool',
-      'R - Rectangle tool (hold Shift for filled)',
-      'U - Filled rectangle tool',
-      'C - Circle tool',
-      'O - Filled circle tool',
-      'F - Fill tool',
-      'I - Dropper tool (sample char + FG/BG)',
-      'T - Text tool (click to place cursor, type to enter text, Esc to finish)',
-      'E - Eraser tool',
-      'S - Selection tool',
-      'Ctrl/Cmd+Z - Undo',
-      'Ctrl/Cmd+Shift+Z - Redo',
-      'Ctrl/Cmd+C - Copy selection',
-      'Ctrl/Cmd+X - Cut selection (copy + erase)',
-      'Ctrl/Cmd+V - Paste',
-      'Delete/Backspace - Delete selection contents',
-      'Drag inside selection - Move selection',
-'+ / - - Zoom in/out',
+    const rows: Array<[string, string] | [string]> = [
+      ['Tools'],
+      ['S', 'Select: click a box to move, resize or label it; drag to select characters'],
+      ['P', 'Pencil'],
+      ['L', 'Line: box lines or a character (Border setting)'],
+      ['B or R', 'Box: drag to draw; switches to Select when you let go'],
+      ['C / O', 'Circle / filled circle'],
+      ['F', 'Fill an area'],
+      ['T', 'Text: click (or just start typing over the canvas); Esc to finish'],
+      ['E', 'Eraser (makes cells empty)'],
+      ['I', 'Pick the character and colors under the mouse'],
+      ['Boxes (Select tool)'],
+      ['Double-click / Enter', 'Type a label inside the box'],
+      ['Drag', 'Move it; drag a corner to resize'],
+      ['Arrows', 'Nudge (Shift = 5 cells)'],
+      ['Delete', 'Remove it'],
+      ['Alt-drag', 'Select characters even on top of a box'],
+      ['Edit'],
+      [`${MOD}Z / ${MOD}${SHIFT}Z`, 'Undo / redo'],
+      [`${MOD}C / ${MOD}X / ${MOD}V`, 'Copy, cut, paste (the selection, the box, or the whole drawing)'],
+      [`${MOD}A`, 'Select all'],
+      ['Delete', 'Clear the selection (boxes inside it too)'],
+      ['Esc', 'Deselect, close a menu, or leave the Text tool'],
+      ['View'],
+      [`${MOD}+ / ${MOD}−`, 'Zoom in / out'],
+      [`${MOD}-scroll, pinch`, 'Zoom at the mouse'],
+      [`${MOD}0 / ${MOD}1`, 'Fit to window / actual size'],
     ];
-    alert('Keyboard Shortcuts:\n\n' + shortcuts.join('\n'));
+    showInfoDialog('Keyboard Shortcuts', shortcutTable(rows), 560);
   }
 }

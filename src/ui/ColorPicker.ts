@@ -30,40 +30,34 @@ export class ColorPicker {
     this.element.innerHTML = '';
 
     // Foreground section
-    const fgLabel = document.createElement('div');
-    fgLabel.className = 'color-label';
-    fgLabel.textContent = 'FG';
-    this.element.appendChild(fgLabel);
+    this.element.appendChild(this.heading('Text', this.foreground));
 
     const fgGrid = document.createElement('div');
     fgGrid.className = 'color-grid';
     for (let i = 0; i < 16; i++) {
       const swatch = this.createSwatch(i, 'fg');
-      if (i === this.foreground) swatch.classList.add('selected');
+      if (i === this.foreground) this.markSelected(swatch, i);
       fgGrid.appendChild(swatch);
     }
     // Transparent swatch
     const fgTransparent = this.createTransparentSwatch('fg');
-    if (isTransparent(this.foreground)) fgTransparent.classList.add('selected');
+    if (isTransparent(this.foreground)) this.markSelected(fgTransparent, TRANSPARENT_COLOR);
     fgGrid.appendChild(fgTransparent);
     this.element.appendChild(fgGrid);
 
     // Background section
-    const bgLabel = document.createElement('div');
-    bgLabel.className = 'color-label';
-    bgLabel.textContent = 'BG';
-    this.element.appendChild(bgLabel);
+    this.element.appendChild(this.heading('Background', this.background));
 
     const bgGrid = document.createElement('div');
     bgGrid.className = 'color-grid';
     for (let i = 0; i < 16; i++) {
       const swatch = this.createSwatch(i, 'bg');
-      if (i === this.background) swatch.classList.add('selected');
+      if (i === this.background) this.markSelected(swatch, i);
       bgGrid.appendChild(swatch);
     }
     // Transparent swatch
     const bgTransparent = this.createTransparentSwatch('bg');
-    if (isTransparent(this.background)) bgTransparent.classList.add('selected');
+    if (isTransparent(this.background)) this.markSelected(bgTransparent, TRANSPARENT_COLOR);
     bgGrid.appendChild(bgTransparent);
     this.element.appendChild(bgGrid);
 
@@ -81,7 +75,40 @@ export class ColorPicker {
       preview.style.color = DOS_PALETTE[this.foreground];
     }
     preview.textContent = 'Aa';
+    preview.title = `What you draw: ${this.colorName(this.foreground)} on ${this.colorName(this.background)}`;
     this.element.appendChild(preview);
+  }
+
+  /** "Text (FG)" with a chip and the name of the current color. */
+  private heading(text: string, color: number): HTMLElement {
+    const label = document.createElement('div');
+    label.className = 'color-label';
+    const title = document.createElement('span');
+    title.textContent = text;
+    title.title = text === 'Text' ? 'Foreground (FG): the color of characters and lines' : 'Background (BG): the color behind each character';
+    const current = document.createElement('span');
+    current.className = 'color-current';
+    const chip = document.createElement('span');
+    chip.className = `color-current-chip ${isTransparent(color) ? 'color-swatch-transparent' : ''}`;
+    if (!isTransparent(color)) chip.style.backgroundColor = DOS_PALETTE[color];
+    current.appendChild(chip);
+    current.appendChild(document.createTextNode(this.colorName(color)));
+    label.appendChild(title);
+    label.appendChild(current);
+    return label;
+  }
+
+  private colorName(color: number): string {
+    return isTransparent(color) ? 'Transparent' : DOS_COLOR_NAMES[color];
+  }
+
+  /** Ring plus a check mark that shows on any color (dark mark on light colors). */
+  private markSelected(swatch: HTMLElement, color: number): void {
+    swatch.classList.add('selected');
+    const light = [7, 10, 11, 14, 15, 9, 12, 13].includes(color) || isTransparent(color);
+    swatch.classList.add(light ? 'selected-on-light' : 'selected-on-dark');
+    swatch.textContent = '✓';
+    swatch.title += ' (selected)';
   }
 
   private createSwatch(colorIndex: number, type: 'fg' | 'bg'): HTMLElement {

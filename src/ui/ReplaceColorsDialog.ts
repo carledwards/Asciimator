@@ -1,3 +1,4 @@
+import { showToast } from './Toast';
 import { DOS_PALETTE, DOS_COLOR_NAMES, TRANSPARENT_COLOR } from '../core/DosColors';
 
 export interface ReplaceColorsResult {
@@ -118,7 +119,7 @@ export class ReplaceColorsDialog {
     replaceBtn.textContent = 'Replace';
     replaceBtn.addEventListener('click', () => {
       if (fromColor === -2 || toColor === -2) {
-        alert('Please select both a "From" and "To" color.');
+        showToast('Pick both a "From" and a "To" color.');
         return;
       }
       this.close();

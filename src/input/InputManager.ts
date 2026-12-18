@@ -81,27 +81,58 @@ export class InputManager {
       return true;
     }
 
+    // Zoom: ⌘/Ctrl + = / - / 0 / 1 zoom the canvas instead of the whole page.
+    // Plain +, -, 0 also work (unless typing with the Text tool).
+    // With the Text tool, plain keys are text: no zoom keys, no tool shortcuts
+    const textTool = active?.getName() === 'text';
+    if (textTool && !mod && data.key === 'Escape' && !active?.isActive?.()) {
+      // Esc again after finishing the text leaves the Text tool
+      this.toolManager.setActiveTool('selection');
+      return true;
+    }
+    if (!data.modifiers.alt && (mod || !textTool)) {
+      const k = data.key;
+      if (k === '=' || k === '+') {
+        data.preventDefault();
+        eventBus.emit(Events.ZOOM_STEP, 1);
+        return true;
+      }
+      if (k === '-' || k === '_') {
+        data.preventDefault();
+        eventBus.emit(Events.ZOOM_STEP, -1);
+        return true;
+      }
+      if (k === '0') {
+        data.preventDefault();
+        eventBus.emit(Events.ZOOM_FIT, null);
+        return true;
+      }
+      if (mod && k === '1') {
+        data.preventDefault();
+        eventBus.emit(Events.ZOOM_CHANGED, 1);
+        return true;
+      }
+    }
+
     // Tool shortcuts (only when no modifier)
-    if (!mod && !data.modifiers.alt) {
+    if (!mod && !data.modifiers.alt && !textTool) {
       const toolMap: Record<string, string> = {
         'p': 'pencil',
         'l': 'line',
         'r': 'rectangle',
-        'u': 'filled-rectangle',
+        'u': 'rectangle', // was "filled rectangle"; now the Rectangle tool's Fill setting
         'c': 'circle',
-        'o': 'filled-circle',
+        'o': 'circle', // was "filled circle"; now the Circle tool's Fill setting
         'f': 'fill',
         'i': 'dropper',
         't': 'text',
         'e': 'eraser',
         's': 'selection',
-        'j': 'smartline',
-        'b': 'smartbox',
+        'j': 'line',      // was "smart line"; now the Line tool's Border setting
+        'b': 'rectangle', // was "smart box"; now the Rectangle tool's Border setting
       };
       const toolName = toolMap[data.key.toLowerCase()];
       if (toolName && this.toolManager) {
-        // Don't switch tools if text tool is active and typing
-        if (active?.getName() === 'text' && active.isActive?.()) return false;
         this.toolManager.setActiveTool(toolName);
         return true;
       }

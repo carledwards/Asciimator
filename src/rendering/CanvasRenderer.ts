@@ -1,3 +1,5 @@
+import { glyphRects } from '../io/GlyphShapes';
+import { isBoxChar } from '../tools/BoxDrawing';
 import { Cell, Position, CellAttributes } from '../core/types';
 import { DOS_PALETTE, getPaletteColor, isTransparent } from '../core/DosColors';
 import { eventBus, Events } from '../core/EventBus';
@@ -47,6 +49,26 @@ const BOX_CHAR_SEGMENTS: Record<string, LineSeg[]> = {
     [CM, 0, CM, CM], [CM, CP, CM, 1], [CP, 0, CP, CM], [CP, CP, CP, 1],
     [0, CM, CM, CM], [CP, CM, 1, CM], [0, CP, CM, CP], [CP, CP, 1, CP],
   ],
+
+  // Mixed: a single line meeting a double one. Same positions as above so they line up.
+  '╟': [[CM, 0, CM, 1], [CP, 0, CP, 1], [CP, .5, 1, .5]],
+  '╢': [[CM, 0, CM, 1], [CP, 0, CP, 1], [0, .5, CM, .5]],
+  '╞': [[.5, 0, .5, 1], [.5, CM, 1, CM], [.5, CP, 1, CP]],
+  '╡': [[.5, 0, .5, 1], [0, CM, .5, CM], [0, CP, .5, CP]],
+  '╤': [[0, CM, 1, CM], [0, CP, 1, CP], [.5, CP, .5, 1]],
+  '╥': [[0, .5, 1, .5], [CM, .5, CM, 1], [CP, .5, CP, 1]],
+  '╧': [[0, CM, 1, CM], [0, CP, 1, CP], [.5, 0, .5, CM]],
+  '╨': [[0, .5, 1, .5], [CM, 0, CM, .5], [CP, 0, CP, .5]],
+  '╪': [[0, CM, 1, CM], [0, CP, 1, CP], [.5, 0, .5, 1]],
+  '╫': [[CM, 0, CM, 1], [CP, 0, CP, 1], [0, .5, 1, .5]],
+  '╒': [[.5, CM, 1, CM], [.5, CP, 1, CP], [.5, CM, .5, 1]],
+  '╓': [[CM, .5, 1, .5], [CM, .5, CM, 1], [CP, .5, CP, 1]],
+  '╕': [[0, CM, .5, CM], [0, CP, .5, CP], [.5, CM, .5, 1]],
+  '╖': [[0, .5, CP, .5], [CM, .5, CM, 1], [CP, .5, CP, 1]],
+  '╘': [[.5, CM, 1, CM], [.5, CP, 1, CP], [.5, 0, .5, CP]],
+  '╙': [[CM, .5, 1, .5], [CM, 0, CM, .5], [CP, 0, CP, .5]],
+  '╛': [[0, CM, .5, CM], [0, CP, .5, CP], [.5, 0, .5, CP]],
+  '╜': [[0, .5, CP, .5], [CM, 0, CM, .5], [CP, 0, CP, .5]],
 };
 
 export class CanvasRenderer {
@@ -57,6 +79,12 @@ export class CanvasRenderer {
   private animationFrameId: number | null = null;
   private isDirty = true;
   private zoom = 1;
+  /** While true, the canvas re-fits whenever the window or document size changes. */
+  private fitMode = true;
+  private viewport: HTMLElement | null = null;
+  private static readonly MIN_ZOOM = 0.3;
+  private static readonly MAX_ZOOM = 6;
+  private static readonly ZOOM_STEP = 1.25;
 
   // Cursor overlay
   private cursorPosition: Position | null = null;
@@ -71,10 +99,19 @@ export class CanvasRenderer {
   private previewCells: Map<string, Cell> = new Map();
   private toolDragInfo: ToolDragInfo | null = null;
 
+  // Selected box (Box tool): outline + corner handles
+  private boxHandles: { x: number; y: number; w: number; h: number } | null = null;
+  /** For a selected line: handles at its two ends instead of the corners */
+  private lineEnds: Array<{ x: number; y: number }> | null = null;
+  /** Faint outline of the box under the mouse (Selection tool) */
+  private boxHover: { x: number; y: number; w: number; h: number } | null = null;
+
   // Move guide lines
   private moveGuides = false;
   private backdropMode: BackdropMode;
   private readonly backdropSolid = '#1b2238';
+  private readonly emptyDot = '#3a4670';
+  private readonly spaceMarker = '#56638f';
   private readonly checkerA = '#cccccc';
   private readonly checkerB = '#999999';
 
@@ -94,9 +131,16 @@ export class CanvasRenderer {
 
     eventBus.on(Events.RENDER_REQUEST, () => this.markDirty());
     eventBus.on(Events.ZOOM_CHANGED, (z: unknown) => {
-      this.zoom = z as number;
-      this.calculateDimensions();
-      this.markDirty();
+      this.fitMode = false;
+      this.setZoom(z as number);
+    });
+    eventBus.on(Events.ZOOM_STEP, (step: unknown) => {
+      this.fitMode = false;
+      this.setZoom(this.zoom * Math.pow(CanvasRenderer.ZOOM_STEP, step as number));
+    });
+    eventBus.on(Events.ZOOM_FIT, () => {
+      this.fitMode = true;
+      this.fitToViewport();
     });
     eventBus.on<ToolDragInfo | null>(Events.TOOL_DRAG_INFO, (info) => {
       this.toolDragInfo = info;
@@ -108,15 +152,74 @@ export class CanvasRenderer {
     });
   }
 
+  /**
+   * Hook up the scrolling element that holds the canvas: enables
+   * ⌘/Ctrl-scroll and trackpad-pinch zoom, and re-fitting on resize.
+   */
+  attachViewport(viewport: HTMLElement): void {
+    this.viewport = viewport;
+    viewport.addEventListener('wheel', (e) => {
+      // Trackpad pinch arrives as a wheel event with ctrlKey set.
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      this.fitMode = false;
+      // Mouse wheels send ~100 per notch, trackpad pinches a few units per event:
+      // cap each event so one notch is about one zoom step.
+      const delta = Math.max(-22, Math.min(22, e.deltaY));
+      const factor = Math.exp(-delta * 0.01);
+      this.setZoom(this.zoom * factor, e.clientX, e.clientY);
+    }, { passive: false });
+    const viewportObserver = new ResizeObserver(() => {
+      if (this.fitMode) this.fitToViewport();
+    });
+    viewportObserver.observe(viewport);
+  }
+
+  /** Set zoom, keeping the canvas point under (clientX, clientY) in place when given. */
+  private setZoom(zoom: number, clientX?: number, clientY?: number): void {
+    const next = Math.max(CanvasRenderer.MIN_ZOOM, Math.min(CanvasRenderer.MAX_ZOOM, zoom));
+    const before = this.canvas.getBoundingClientRect();
+    const fx = clientX !== undefined && before.width ? (clientX - before.left) / before.width : 0.5;
+    const fy = clientY !== undefined && before.height ? (clientY - before.top) / before.height : 0.5;
+
+    this.zoom = next;
+    this.calculateDimensions();
+    this.markDirty();
+
+    if (this.viewport && clientX !== undefined && clientY !== undefined) {
+      const after = this.canvas.getBoundingClientRect();
+      this.viewport.scrollLeft += after.left + fx * after.width - clientX;
+      this.viewport.scrollTop += after.top + fy * after.height - clientY;
+    }
+  }
+
+  private fitToViewport(): void {
+    if (!this.viewport) return;
+    const style = getComputedStyle(this.viewport);
+    const padX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 2; // + canvas border
+    const padY = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + 2;
+    const availW = this.viewport.clientWidth - padX;
+    const availH = this.viewport.clientHeight - padY;
+    if (availW <= 0 || availH <= 0) return;
+    const cols = this.compositeBuffer.getWidth();
+    const rows = this.compositeBuffer.getHeight();
+    // charWidth = floor(10 * zoom), charHeight = floor(1.6 * charWidth)
+    const zoom = Math.min(availW / (10 * cols), availH / (16 * rows));
+    this.setZoom(zoom);
+  }
+
+  getZoom(): number { return this.zoom; }
+
   private calculateDimensions(): void {
     const CHAR_ASPECT_RATIO = 1.6;
     const baseCharWidth = 10 * this.zoom;
-    this.charWidth = Math.floor(baseCharWidth);
+    this.charWidth = Math.max(3, Math.floor(baseCharWidth));
     this.charHeight = Math.floor(this.charWidth * CHAR_ASPECT_RATIO);
     this.canvas.width = this.charWidth * this.compositeBuffer.getWidth();
     this.canvas.height = this.charHeight * this.compositeBuffer.getHeight();
     this.canvas.style.width = `${this.canvas.width}px`;
     this.canvas.style.height = `${this.canvas.height}px`;
+    eventBus.emit(Events.ZOOM_APPLIED, this.zoom);
   }
 
   getCanvas(): HTMLCanvasElement {
@@ -124,6 +227,10 @@ export class CanvasRenderer {
   }
 
   refreshDimensions(): void {
+    if (this.fitMode && this.viewport) {
+      this.fitToViewport();
+      return;
+    }
     this.calculateDimensions();
     this.markDirty();
   }
@@ -167,6 +274,21 @@ export class CanvasRenderer {
     this.markDirty();
   }
 
+  /** Show (or clear with null) the selected box's outline and resize handles. */
+  setBoxHandles(rect: { x: number; y: number; w: number; h: number } | null, ends?: Array<{ x: number; y: number }>): void {
+    this.boxHandles = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : null;
+    this.lineEnds = rect && ends ? ends : null;
+    this.markDirty();
+  }
+
+  setBoxHover(rect: { x: number; y: number; w: number; h: number } | null): void {
+    const same = rect && this.boxHover && rect.x === this.boxHover.x && rect.y === this.boxHover.y
+      && rect.w === this.boxHover.w && rect.h === this.boxHover.h;
+    if (same || (!rect && !this.boxHover)) return;
+    this.boxHover = rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : null;
+    this.markDirty();
+  }
+
   setMoveGuides(show: boolean): void {
     this.moveGuides = show;
     this.markDirty();
@@ -197,6 +319,7 @@ export class CanvasRenderer {
   private renderFrame(): void {
     const buffer = this.compositeBuffer.flatten();
     const transparencyMap = this.compositeBuffer.getTransparencyMap();
+    const occupancyMap = this.compositeBuffer.getOccupancyMap();
     const w = this.compositeBuffer.getWidth();
     const h = this.compositeBuffer.getHeight();
 
@@ -216,7 +339,8 @@ export class CanvasRenderer {
         const bgTransparent = previewCell
           ? isTransparent(previewCell.attributes.background)
           : transparencyMap[y][x];
-        this.drawCell(x, y, cell, bgTransparent);
+        const occupied = !!previewCell || occupancyMap[y][x];
+        this.drawCell(x, y, cell, bgTransparent, occupied);
       }
     }
 
@@ -226,6 +350,17 @@ export class CanvasRenderer {
       if (this.moveGuides) {
         this.drawMoveGuides();
       }
+    }
+
+    if (this.boxHover && !this.sameRect(this.boxHover, this.boxHandles)) {
+      const { x, y, w, h } = this.boxHover;
+      this.ctx.strokeStyle = 'rgba(85, 255, 255, 0.45)';
+      this.ctx.lineWidth = 1;
+      this.ctx.strokeRect(x * this.charWidth + 0.5, y * this.charHeight + 0.5, w * this.charWidth - 1, h * this.charHeight - 1);
+    }
+
+    if (this.boxHandles) {
+      this.drawBoxHandles();
     }
 
     if (this.toolDragInfo) {
@@ -238,10 +373,18 @@ export class CanvasRenderer {
     }
   }
 
-  private drawTransparentBackdrop(px: number, py: number): void {
+  private drawTransparentBackdrop(px: number, py: number, showDot: boolean): void {
     if (this.backdropMode === 'solid') {
       this.ctx.fillStyle = this.backdropSolid;
       this.ctx.fillRect(px, py, this.charWidth, this.charHeight);
+      if (showDot) {
+        // A faint dot marks truly empty cells, so they can't be mistaken for a black space.
+        const r = Math.max(0.75, this.charWidth / 12);
+        this.ctx.fillStyle = this.emptyDot;
+        this.ctx.beginPath();
+        this.ctx.arc(px + this.charWidth / 2, py + this.charHeight / 2, r, 0, Math.PI * 2);
+        this.ctx.fill();
+      }
       return;
     }
 
@@ -255,13 +398,34 @@ export class CanvasRenderer {
     }
   }
 
-  private drawCell(x: number, y: number, cell: Cell, bgTransparent: boolean): void {
+  /** A dim ␣ shape: marks a space with a transparent background, which is otherwise invisible. */
+  private drawSpaceMarker(px: number, py: number): void {
+    const w = this.charWidth;
+    const h = this.charHeight;
+    const left = px + w * 0.22;
+    const right = px + w * 0.78;
+    const base = py + h * 0.68;
+    const tick = h * 0.12;
+    this.ctx.strokeStyle = this.backdropMode === 'solid' ? this.spaceMarker : '#666666';
+    this.ctx.lineWidth = Math.max(1, w / 10);
+    this.ctx.beginPath();
+    this.ctx.moveTo(left, base - tick);
+    this.ctx.lineTo(left, base);
+    this.ctx.lineTo(right, base);
+    this.ctx.lineTo(right, base - tick);
+    this.ctx.stroke();
+  }
+
+  private drawCell(x: number, y: number, cell: Cell, bgTransparent: boolean, occupied: boolean): void {
     const px = x * this.charWidth;
     const py = y * this.charHeight;
 
     // Background
     if (bgTransparent) {
-      this.drawTransparentBackdrop(px, py);
+      const blank = !cell.char || cell.char === ' ';
+      // Dot = truly empty. A space with no background gets a dim ␣ instead.
+      this.drawTransparentBackdrop(px, py, blank && !occupied);
+      if (blank && occupied) this.drawSpaceMarker(px, py);
     } else {
       this.ctx.fillStyle = getPaletteColor(cell.attributes.background);
       this.ctx.fillRect(px, py, this.charWidth, this.charHeight);
@@ -270,8 +434,13 @@ export class CanvasRenderer {
     // Character
     if (cell.char && cell.char !== ' ' && cell.char.charCodeAt(0) > 31) {
       const segments = BOX_CHAR_SEGMENTS[cell.char];
+      const rects = segments ? null : glyphRects(cell.char, this.charWidth, this.charHeight);
       if (segments) {
         this.drawBoxSegments(px, py, segments, cell.attributes);
+      } else if (rects && isBoxChar(cell.char)) {
+        // Other box characters (mixed junctions such as ╟ ╤ ╪) as solid strokes, like image export
+        this.ctx.fillStyle = isTransparent(cell.attributes.foreground) ? '#888888' : getPaletteColor(cell.attributes.foreground);
+        for (const r of rects) this.ctx.fillRect(px + r.x, py + r.y, r.w, r.h);
       } else {
         this.ctx.fillStyle = isTransparent(cell.attributes.foreground)
           ? '#888888'
@@ -331,6 +500,37 @@ export class CanvasRenderer {
 
     this.ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
     this.ctx.fillRect(px, py, pw, ph);
+  }
+
+  private sameRect(a: { x: number; y: number; w: number; h: number } | null, b: { x: number; y: number; w: number; h: number } | null): boolean {
+    return !!a && !!b && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+  }
+
+  private drawBoxHandles(): void {
+    if (!this.boxHandles) return;
+    const { x, y, w, h } = this.boxHandles;
+    const px = x * this.charWidth;
+    const py = y * this.charHeight;
+    const pw = w * this.charWidth;
+    const ph = h * this.charHeight;
+
+    this.ctx.strokeStyle = '#55ffff';
+    this.ctx.lineWidth = 1;
+    this.ctx.setLineDash([3, 3]);
+    this.ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+    this.ctx.setLineDash([]);
+
+    // Handles: the four corners, or a line's two ends (centered on their cells)
+    const size = Math.max(6, Math.min(this.charWidth, 10));
+    const corners = this.lineEnds
+      ? this.lineEnds.map(e => [(e.x + 0.5) * this.charWidth, (e.y + 0.5) * this.charHeight])
+      : [[px, py], [px + pw, py], [px, py + ph], [px + pw, py + ph]];
+    for (const [cx, cy] of corners) {
+      this.ctx.fillStyle = '#55ffff';
+      this.ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
+      this.ctx.strokeStyle = '#000000';
+      this.ctx.strokeRect(cx - size / 2 + 0.5, cy - size / 2 + 0.5, size - 1, size - 1);
+    }
   }
 
   private drawMoveGuides(): void {
@@ -471,5 +671,4 @@ export class CanvasRenderer {
     }
   }
 
-  getZoom(): number { return this.zoom; }
 }

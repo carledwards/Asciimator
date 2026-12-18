@@ -1,568 +1,549 @@
 import { Document } from '../document/Document';
 import { CompositeBuffer } from '../rendering/CompositeBuffer';
-import { exportPlainText, ExportRegion } from '../io/ExportPlainText';
+import { ExportRegion, exportVisibleText, exportAnsiText, contentBounds } from '../io/ExportPlainText';
 import { exportTypeScript } from '../io/ExportTypeScript';
+import { exportPython } from '../io/ExportPython';
 import { exportJSON } from '../io/ExportJSON';
 import { exportSVG } from '../io/ExportSVG';
 import { exportPNG } from '../io/ExportPNG';
-import { exportPython } from '../io/ExportPython';
 import { getPaletteColor } from '../core/DosColors';
+import { glyphRects } from '../io/GlyphShapes';
+import { showToast } from './Toast';
 
-type ExportFormat = 'ansi' | 'typescript' | 'python' | 'json' | 'svg' | 'png';
-type DragHandle = 'none' | 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw' | 'move';
+type Kind = 'text' | 'ansi' | 'image' | 'code' | 'file';
+type AreaMode = 'drawing' | 'selection' | 'whole' | 'custom';
+type DragMode = 'none' | 'new' | 'move' | 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
-const SOURCE_CHAR_W = 8;
-const SOURCE_CHAR_H = 12;
-const DRAG_HIT_RADIUS = 8;
+interface Settings {
+  kind: Kind;
+  markdown: boolean;
+  imageFormat: 'png' | 'svg';
+  transparent: boolean;
+  codeLang: 'typescript' | 'python';
+  codeColors: boolean;
+}
 
+const SETTINGS_KEY = 'asciimator-export-settings';
+const DEFAULTS: Settings = {
+  kind: 'text', markdown: false, imageFormat: 'png', transparent: true, codeLang: 'typescript', codeColors: false,
+};
+
+const KINDS: Array<{ id: Kind; label: string; detail: string }> = [
+  { id: 'text', label: 'Text', detail: 'Plain characters, for chat, email, a README or a code comment.' },
+  { id: 'ansi', label: 'Colored text', detail: 'Text with color codes, for terminals and shell scripts.' },
+  { id: 'image', label: 'Image', detail: 'A picture (PNG or SVG) that looks like the canvas.' },
+  { id: 'code', label: 'Code', detail: 'A TypeScript or Python string you can use in a program.' },
+  { id: 'file', label: 'Asciimator file', detail: 'The whole tab with layers and boxes, to open again later.' },
+];
+
+/** Area picture: pixels per cell before it's scaled to fit the dialog */
+const PIC_W = 8;
+const PIC_H = 12;
+/** How close (in screen pixels) the pointer must be to grab an edge or corner */
+const GRAB_PX = 10;
+
+/**
+ * File ▸ Export. You pick what you want (text, colored text, image, code or a
+ * file), and the preview shows exactly what Copy or Download will give you.
+ * The area starts around your drawing (or selection); drag anywhere on the
+ * little picture to choose a different one.
+ */
 export class ExportDialog {
   private overlay: HTMLElement | null = null;
-  private previewObjectUrl: string | null = null;
+  private objectUrls: string[] = [];
+  private onKey: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(
     private doc: Document,
     private compositeBuffer: CompositeBuffer,
+    private getName: () => string = () => 'drawing',
   ) {}
 
-  show(initialRegion?: ExportRegion): void {
+  show(selection?: ExportRegion): void {
     if (this.overlay) return;
+    const settings = loadSettings();
+    const whole: ExportRegion = { x1: 0, y1: 0, x2: this.doc.width - 1, y2: this.doc.height - 1 };
+    const drawn = contentBounds(this.compositeBuffer);
+    let areaMode: AreaMode = selection ? 'selection' : drawn ? 'drawing' : 'whole';
+    let region: ExportRegion = selection ?? drawn ?? whole;
 
-    let currentRegion: ExportRegion = initialRegion ?? {
-      x1: 0, y1: 0,
-      x2: this.doc.width - 1,
-      y2: this.doc.height - 1,
-    };
+    // Current output, kept for Copy and Download
+    let outText = '';
+    let outBlob: Blob | null = null;
+    let seq = 0;
 
-    let format: ExportFormat = 'svg';
-    let includeOption = true;
-    let previewTextValue = '';
-    let previewBlob: Blob | null = null;
-    let updateSeq = 0;
-    let dragHandle: DragHandle = 'none';
-    let dragStartCell: { x: number; y: number } | null = null;
-    let dragStartRegion: ExportRegion | null = null;
-
-    // Overlay
-    this.overlay = document.createElement('div');
-    this.overlay.className = 'export-dialog-overlay';
-
-    // Dialog
-    const dialog = document.createElement('div');
-    dialog.className = 'export-dialog';
-
-    // Title
-    const title = document.createElement('h3');
-    title.className = 'export-dialog-title';
-    title.textContent = 'Export Preview';
+    // === Layout ===
+    this.overlay = el('div', 'export-dialog-overlay');
+    const dialog = el('div', 'export-dialog export2');
+    this.overlay.appendChild(dialog);
+    const title = el('h3', 'export-dialog-title', 'Export');
     dialog.appendChild(title);
 
-    // Format selector
-    const formatRow = document.createElement('div');
-    formatRow.className = 'export-dialog-row';
-    const formatLabel = document.createElement('label');
-    formatLabel.textContent = 'Format:';
-    formatLabel.className = 'export-dialog-label';
-    formatRow.appendChild(formatLabel);
+    const body = el('div', 'export2-body');
+    const left = el('div', 'export2-left');
+    const right = el('div', 'export2-right');
+    body.append(left, right);
+    dialog.appendChild(body);
 
-    const formatSelect = document.createElement('select');
-    formatSelect.className = 'export-dialog-select';
-    for (const [value, text] of [
-      ['svg', 'SVG'],
-      ['png', 'PNG'],
-      ['ansi', 'ANSI'],
-      ['typescript', 'TypeScript'],
-      ['python', 'Python'],
-      ['json', 'JSON'],
-    ] as const) {
-      const opt = document.createElement('option');
-      opt.value = value;
-      opt.textContent = text;
-      formatSelect.appendChild(opt);
-    }
-    formatSelect.value = 'svg';
-    formatRow.appendChild(formatSelect);
+    // What do you want?
+    left.appendChild(el('div', 'export2-heading', 'What do you want?'));
+    const kindList = el('div', 'export2-kinds');
+    left.appendChild(kindList);
 
-    // Color checkbox row
-    const colorRow = document.createElement('div');
-    colorRow.className = 'export-dialog-row export-dialog-checkbox';
-    const colorCheckbox = document.createElement('input');
-    colorCheckbox.type = 'checkbox';
-    colorCheckbox.id = 'export-include-colors';
-    colorCheckbox.checked = true;
-    const colorLabel = document.createElement('label');
-    colorLabel.htmlFor = 'export-include-colors';
-    colorLabel.textContent = 'Include cell backgrounds';
-    colorRow.appendChild(colorCheckbox);
-    colorRow.appendChild(colorLabel);
+    // Options (depend on the kind)
+    const optionsHeading = el('div', 'export2-heading', 'Options');
+    const options = el('div', 'export2-options');
+    left.append(optionsHeading, options);
 
-    // Region inputs
-    const regionRow = document.createElement('div');
-    regionRow.className = 'export-dialog-row export-dialog-region';
+    // Area
+    const areaSection = el('div', 'export2-area');
+    areaSection.appendChild(el('div', 'export2-heading', 'Area'));
+    const areaButtons = el('div', 'box-seg export2-area-buttons');
+    areaSection.appendChild(areaButtons);
+    const pic = document.createElement('canvas');
+    pic.className = 'export2-pic';
+    areaSection.appendChild(pic);
+    const areaInfo = el('div', 'export2-note');
+    areaSection.appendChild(areaInfo);
+    left.appendChild(areaSection);
 
-    const inputs: Record<string, HTMLInputElement> = {};
-    for (const [key, label, val] of [
-      ['x1', 'Start Col', currentRegion.x1],
-      ['y1', 'Start Row', currentRegion.y1],
-      ['x2', 'End Col', currentRegion.x2],
-      ['y2', 'End Row', currentRegion.y2],
-    ] as const) {
-      const group = document.createElement('div');
-      group.className = 'export-dialog-input-group';
-      const lbl = document.createElement('label');
-      lbl.textContent = label;
-      lbl.className = 'export-dialog-input-label';
-      group.appendChild(lbl);
-      const inp = document.createElement('input');
-      inp.type = 'number';
-      inp.className = 'export-dialog-input';
-      inp.value = String(val);
-      inp.min = '0';
-      inp.max = key.startsWith('x') ? String(this.doc.width - 1) : String(this.doc.height - 1);
-      inputs[key] = inp;
-      group.appendChild(inp);
-      regionRow.appendChild(group);
-    }
-
-    // Preview (text or image)
+    // Preview
+    right.appendChild(el('div', 'export2-heading', 'Preview: exactly what you’ll get'));
     const previewText = document.createElement('textarea');
-    previewText.className = 'export-dialog-preview';
+    previewText.className = 'export2-preview-text';
     previewText.readOnly = true;
     previewText.spellcheck = false;
-
-    const previewImageWrap = document.createElement('div');
-    previewImageWrap.className = 'export-dialog-preview export-dialog-preview-image-wrap';
+    previewText.wrap = 'off';
+    const previewImageWrap = el('div', 'export2-preview-image');
     const previewImage = document.createElement('img');
-    previewImage.className = 'export-dialog-preview-image';
     previewImage.alt = 'Export preview';
     previewImageWrap.appendChild(previewImage);
-
-    // Main content layout: controls + source (left) and output (right)
-    const content = document.createElement('div');
-    content.className = 'export-dialog-content';
-    const controlsPanel = document.createElement('div');
-    controlsPanel.className = 'export-dialog-controls';
-    const previewPanel = document.createElement('div');
-    previewPanel.className = 'export-dialog-preview-pane';
-    const sourcePanel = document.createElement('div');
-    sourcePanel.className = 'export-dialog-output-panel export-dialog-source-panel';
-    const outputPanel = document.createElement('div');
-    outputPanel.className = 'export-dialog-output-panel';
-
-    const sourceTitle = document.createElement('div');
-    sourceTitle.className = 'export-dialog-panel-title';
-    sourceTitle.textContent = 'Source';
-    const outputTitle = document.createElement('div');
-    outputTitle.className = 'export-dialog-panel-title';
-    outputTitle.textContent = 'Output';
-
-    const sourceWrap = document.createElement('div');
-    sourceWrap.className = 'export-dialog-preview export-dialog-preview-image-wrap';
-    sourceWrap.style.display = 'flex';
-    const sourceCanvas = document.createElement('canvas');
-    sourceCanvas.className = 'export-dialog-preview-image export-dialog-source-canvas';
-    sourceWrap.appendChild(sourceCanvas);
-
-    controlsPanel.appendChild(formatRow);
-    controlsPanel.appendChild(colorRow);
-    controlsPanel.appendChild(regionRow);
-    sourcePanel.appendChild(sourceTitle);
-    sourcePanel.appendChild(sourceWrap);
-    controlsPanel.appendChild(sourcePanel);
-    outputPanel.appendChild(outputTitle);
-    outputPanel.appendChild(previewText);
-    outputPanel.appendChild(previewImageWrap);
-    previewPanel.appendChild(outputPanel);
-
-    content.appendChild(controlsPanel);
-    content.appendChild(previewPanel);
-    dialog.appendChild(content);
+    const previewNote = el('div', 'export2-note');
+    const previewWarn = el('div', 'export2-warn');
+    right.append(previewText, previewImageWrap, previewNote, previewWarn);
 
     // Buttons
-    const btnRow = document.createElement('div');
-    btnRow.className = 'export-dialog-buttons';
+    const buttons = el('div', 'export-dialog-buttons');
+    const cancelBtn = el('button', 'export-dialog-btn', 'Close') as HTMLButtonElement;
+    const downloadBtn = el('button', 'export-dialog-btn') as HTMLButtonElement;
+    const copyBtn = el('button', 'export-dialog-btn export-dialog-btn-primary') as HTMLButtonElement;
+    buttons.append(cancelBtn, downloadBtn, copyBtn);
+    dialog.appendChild(buttons);
 
-    const copyBtn = document.createElement('button');
-    copyBtn.className = 'export-dialog-btn export-dialog-btn-primary';
-    copyBtn.textContent = 'Copy to Clipboard';
-
-    const downloadBtn = document.createElement('button');
-    downloadBtn.className = 'export-dialog-btn export-dialog-btn-primary';
-    downloadBtn.textContent = 'Download';
-
-    const cancelBtn = document.createElement('button');
-    cancelBtn.className = 'export-dialog-btn';
-    cancelBtn.textContent = 'Cancel';
-
-    btnRow.appendChild(copyBtn);
-    btnRow.appendChild(downloadBtn);
-    btnRow.appendChild(cancelBtn);
-    dialog.appendChild(btnRow);
-
-    this.overlay.appendChild(dialog);
     document.body.appendChild(this.overlay);
 
-    const normalizeRegion = (raw: ExportRegion): ExportRegion => ({
-      x1: Math.max(0, Math.min(Math.min(raw.x1, raw.x2), this.doc.width - 1)),
-      y1: Math.max(0, Math.min(Math.min(raw.y1, raw.y2), this.doc.height - 1)),
-      x2: Math.max(0, Math.min(Math.max(raw.x1, raw.x2), this.doc.width - 1)),
-      y2: Math.max(0, Math.min(Math.max(raw.y1, raw.y2), this.doc.height - 1)),
-    });
+    // === Rendering the controls ===
 
-    const setInputsFromRegion = (r: ExportRegion) => {
-      inputs.x1.value = String(r.x1);
-      inputs.y1.value = String(r.y1);
-      inputs.x2.value = String(r.x2);
-      inputs.y2.value = String(r.y2);
+    const renderKinds = () => {
+      kindList.innerHTML = '';
+      for (const k of KINDS) {
+        const row = el('label', `export2-kind ${settings.kind === k.id ? 'selected' : ''}`);
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'export-kind';
+        radio.checked = settings.kind === k.id;
+        radio.addEventListener('change', () => {
+          settings.kind = k.id;
+          refresh();
+        });
+        const text = el('div', 'export2-kind-text');
+        text.append(el('div', 'export2-kind-label', k.label), el('div', 'export2-kind-detail', k.detail));
+        row.append(radio, text);
+        kindList.appendChild(row);
+      }
     };
 
-    const getRegionFromInputs = (): ExportRegion => {
-      const rawX1 = parseInt(inputs.x1.value, 10);
-      const rawY1 = parseInt(inputs.y1.value, 10);
-      const rawX2 = parseInt(inputs.x2.value, 10);
-      const rawY2 = parseInt(inputs.y2.value, 10);
-      return normalizeRegion({
-        x1: Number.isFinite(rawX1) ? rawX1 : currentRegion.x1,
-        y1: Number.isFinite(rawY1) ? rawY1 : currentRegion.y1,
-        x2: Number.isFinite(rawX2) ? rawX2 : currentRegion.x2,
-        y2: Number.isFinite(rawY2) ? rawY2 : currentRegion.y2,
-      });
+    const checkbox = (label: string, checked: boolean, onChange: (v: boolean) => void, title?: string) => {
+      const row = el('label', 'box-check');
+      if (title) row.title = title;
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = checked;
+      input.addEventListener('change', () => onChange(input.checked));
+      row.append(input, document.createTextNode(label));
+      return row;
     };
 
-    const getCanvasCoords = (evt: PointerEvent) => {
-      const rect = sourceCanvas.getBoundingClientRect();
-      const sx = sourceCanvas.width / Math.max(1, rect.width);
-      const sy = sourceCanvas.height / Math.max(1, rect.height);
-      const x = (evt.clientX - rect.left) * sx;
-      const y = (evt.clientY - rect.top) * sy;
-      return { x, y };
+    const segmented = <T extends string>(choices: Array<[T, string]>, value: T, onPick: (v: T) => void) => {
+      const seg = el('div', 'box-seg');
+      for (const [id, label] of choices) {
+        const btn = el('button', `box-seg-btn ${id === value ? 'selected' : ''}`, label) as HTMLButtonElement;
+        btn.addEventListener('click', () => onPick(id));
+        seg.appendChild(btn);
+      }
+      return seg;
     };
 
-    const getCellCoords = (evt: PointerEvent) => {
-      const { x, y } = getCanvasCoords(evt);
-      return {
-        x: Math.max(0, Math.min(this.doc.width - 1, Math.floor(x / SOURCE_CHAR_W))),
-        y: Math.max(0, Math.min(this.doc.height - 1, Math.floor(y / SOURCE_CHAR_H))),
-      };
+    const renderOptions = () => {
+      options.innerHTML = '';
+      const k = settings.kind;
+      if (k === 'text') {
+        options.appendChild(checkbox('Wrap in a Markdown code block (```)', settings.markdown, (v) => { settings.markdown = v; refresh(); },
+          'Keeps the spacing when pasted into GitHub, Slack, Discord and other Markdown places'));
+      } else if (k === 'image') {
+        options.appendChild(segmented<'png' | 'svg'>([['png', 'PNG'], ['svg', 'SVG']], settings.imageFormat, (v) => { settings.imageFormat = v; refresh(); }));
+        options.appendChild(checkbox('Transparent background', settings.transparent, (v) => { settings.transparent = v; refresh(); },
+          'Off: empty cells are filled with black'));
+      } else if (k === 'code') {
+        options.appendChild(segmented<'typescript' | 'python'>([['typescript', 'TypeScript'], ['python', 'Python']], settings.codeLang, (v) => { settings.codeLang = v; refresh(); }));
+        options.appendChild(checkbox('Include colors', settings.codeColors, (v) => { settings.codeColors = v; refresh(); },
+          'Adds arrays with each character’s colors'));
+      }
+      const hasOptions = options.childElementCount > 0;
+      optionsHeading.style.display = hasOptions ? '' : 'none';
+      options.style.display = hasOptions ? '' : 'none';
     };
 
-    const getHandleAtPointer = (evt: PointerEvent): DragHandle => {
-      const { x, y } = getCanvasCoords(evt);
-      const rx = currentRegion.x1 * SOURCE_CHAR_W;
-      const ry = currentRegion.y1 * SOURCE_CHAR_H;
-      const rw = (currentRegion.x2 - currentRegion.x1 + 1) * SOURCE_CHAR_W;
-      const rh = (currentRegion.y2 - currentRegion.y1 + 1) * SOURCE_CHAR_H;
-      const left = rx;
-      const right = rx + rw;
-      const top = ry;
-      const bottom = ry + rh;
-
-      const nearLeft = Math.abs(x - left) <= DRAG_HIT_RADIUS;
-      const nearRight = Math.abs(x - right) <= DRAG_HIT_RADIUS;
-      const nearTop = Math.abs(y - top) <= DRAG_HIT_RADIUS;
-      const nearBottom = Math.abs(y - bottom) <= DRAG_HIT_RADIUS;
-      const withinX = x >= left && x <= right;
-      const withinY = y >= top && y <= bottom;
-
-      if (nearLeft && nearTop) return 'nw';
-      if (nearRight && nearTop) return 'ne';
-      if (nearLeft && nearBottom) return 'sw';
-      if (nearRight && nearBottom) return 'se';
-      if (nearTop && withinX) return 'n';
-      if (nearBottom && withinX) return 's';
-      if (nearLeft && withinY) return 'w';
-      if (nearRight && withinY) return 'e';
-      if (withinX && withinY) return 'move';
-      return 'none';
+    const renderAreaButtons = () => {
+      areaButtons.innerHTML = '';
+      const choices: Array<[AreaMode, string, ExportRegion | null]> = [
+        ['drawing', 'Drawing', drawn],
+        ['selection', 'Selection', selection ?? null],
+        ['whole', 'Whole canvas', whole],
+      ];
+      for (const [mode, label, r] of choices) {
+        if (!r) continue;
+        const btn = el('button', `box-seg-btn ${areaMode === mode ? 'selected' : ''}`, label) as HTMLButtonElement;
+        btn.addEventListener('click', () => {
+          areaMode = mode;
+          region = { ...r };
+          refresh();
+        });
+        areaButtons.appendChild(btn);
+      }
     };
 
-    const cursorForHandle = (handle: DragHandle): string => {
-      if (handle === 'n' || handle === 's') return 'ns-resize';
-      if (handle === 'e' || handle === 'w') return 'ew-resize';
-      if (handle === 'ne' || handle === 'sw') return 'nesw-resize';
-      if (handle === 'nw' || handle === 'se') return 'nwse-resize';
-      if (handle === 'move') return 'move';
-      return 'default';
-    };
+    // === The area picture ===
 
-    const setPreviewMode = (imageMode: boolean) => {
-      previewText.style.display = imageMode ? 'none' : 'block';
-      previewImageWrap.style.display = imageMode ? 'flex' : 'none';
-      copyBtn.disabled = format === 'png';
-      copyBtn.style.opacity = copyBtn.disabled ? '0.6' : '1';
-      copyBtn.style.cursor = copyBtn.disabled ? 'default' : 'pointer';
-    };
-
-    const renderSourcePreview = (r: ExportRegion) => {
-      const cells = this.compositeBuffer.flatten();
-      const transparencyMap = this.compositeBuffer.getTransparencyMap();
-      sourceCanvas.width = this.doc.width * SOURCE_CHAR_W;
-      sourceCanvas.height = this.doc.height * SOURCE_CHAR_H;
-      const ctx = sourceCanvas.getContext('2d');
+    const drawPicture = () => {
+      pic.width = this.doc.width * PIC_W;
+      pic.height = this.doc.height * PIC_H;
+      const ctx = pic.getContext('2d');
       if (!ctx) return;
-
-      // Keep transparent cells transparent so checkerboard shows through.
-      ctx.clearRect(0, 0, sourceCanvas.width, sourceCanvas.height);
-      ctx.font = `bold ${Math.floor(SOURCE_CHAR_H * 0.8)}px "Courier New", "Consolas", monospace`;
-      ctx.textAlign = 'left';
+      const cells = this.compositeBuffer.flatten();
+      const transparent = this.compositeBuffer.getTransparencyMap();
+      ctx.fillStyle = '#0a0e28';
+      ctx.fillRect(0, 0, pic.width, pic.height);
+      ctx.font = `bold ${Math.floor(PIC_H * 0.8)}px "Courier New", Consolas, monospace`;
       ctx.textBaseline = 'top';
-      const textY = Math.round(SOURCE_CHAR_H * 0.06);
-
       for (let y = 0; y < this.doc.height; y++) {
-        const row = cells[y];
-        const tRow = transparencyMap[y];
         for (let x = 0; x < this.doc.width; x++) {
-          const cell = row[x];
-          const px = x * SOURCE_CHAR_W;
-          const py = y * SOURCE_CHAR_H;
-          if (tRow && !tRow[x]) {
+          const cell = cells[y][x];
+          const px = x * PIC_W;
+          const py = y * PIC_H;
+          if (!transparent[y][x]) {
             ctx.fillStyle = getPaletteColor(cell.attributes.background);
-            ctx.fillRect(px, py, SOURCE_CHAR_W, SOURCE_CHAR_H);
+            ctx.fillRect(px, py, PIC_W, PIC_H);
           }
           const ch = cell.char || ' ';
-          if (ch !== ' ') {
-            ctx.fillStyle = getPaletteColor(cell.attributes.foreground);
-            ctx.fillText(ch, px, py + textY);
+          if (ch === ' ') continue;
+          ctx.fillStyle = getPaletteColor(cell.attributes.foreground);
+          const rects = glyphRects(ch, PIC_W, PIC_H);
+          if (rects) {
+            for (const r of rects) {
+              ctx.globalAlpha = r.alpha;
+              ctx.fillRect(px + r.x, py + r.y, r.w, r.h);
+            }
+            ctx.globalAlpha = 1;
+          } else {
+            ctx.fillText(ch, px, py + 1);
           }
         }
       }
-
-      const rx = r.x1 * SOURCE_CHAR_W;
-      const ry = r.y1 * SOURCE_CHAR_H;
-      const rw = (r.x2 - r.x1 + 1) * SOURCE_CHAR_W;
-      const rh = (r.y2 - r.y1 + 1) * SOURCE_CHAR_H;
-
-      ctx.fillStyle = 'rgba(0,0,0,0.35)';
-      ctx.fillRect(0, 0, sourceCanvas.width, ry);
-      ctx.fillRect(0, ry + rh, sourceCanvas.width, sourceCanvas.height - ry - rh);
+      // Dim everything outside the area, then outline it with corner handles
+      const rx = region.x1 * PIC_W;
+      const ry = region.y1 * PIC_H;
+      const rw = (region.x2 - region.x1 + 1) * PIC_W;
+      const rh = (region.y2 - region.y1 + 1) * PIC_H;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+      ctx.fillRect(0, 0, pic.width, ry);
+      ctx.fillRect(0, ry + rh, pic.width, pic.height - ry - rh);
       ctx.fillRect(0, ry, rx, rh);
-      ctx.fillRect(rx + rw, ry, sourceCanvas.width - rx - rw, rh);
-
-      ctx.strokeStyle = 'rgba(0,220,255,0.95)';
+      ctx.fillRect(rx + rw, ry, pic.width - rx - rw, rh);
+      ctx.strokeStyle = '#55ffff';
       ctx.lineWidth = 2;
-      ctx.setLineDash([5, 4]);
-      ctx.strokeRect(rx + 1, ry + 1, Math.max(1, rw - 2), Math.max(1, rh - 2));
-      ctx.setLineDash([]);
-
-      const handleSize = 6;
-      const hx = [rx, rx + rw / 2, rx + rw];
-      const hy = [ry, ry + rh / 2, ry + rh];
-      ctx.fillStyle = 'rgba(0,220,255,1)';
-      for (const x of hx) {
-        for (const y of hy) {
-          if (x === rx + rw / 2 && y === ry + rh / 2) continue;
-          ctx.fillRect(Math.round(x - handleSize / 2), Math.round(y - handleSize / 2), handleSize, handleSize);
-        }
+      ctx.strokeRect(rx + 1, ry + 1, rw - 2, rh - 2);
+      ctx.fillStyle = '#55ffff';
+      const hs = 8;
+      for (const [hx, hy] of [[rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]]) {
+        ctx.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
       }
     };
 
-    // Update preview
-    const updatePreview = async () => {
-      const seq = ++updateSeq;
-      currentRegion = getRegionFromInputs();
-      setInputsFromRegion(currentRegion);
-      format = formatSelect.value as ExportFormat;
-      includeOption = colorCheckbox.checked;
-      previewBlob = null;
-      this.clearPreviewObjectUrl();
-      renderSourcePreview(currentRegion);
-
-      if (format === 'ansi') {
-        previewTextValue = exportPlainText(this.compositeBuffer, currentRegion, includeOption);
-        previewText.value = previewTextValue;
-        setPreviewMode(false);
-      } else if (format === 'typescript') {
-        previewTextValue = exportTypeScript(this.compositeBuffer, 'asciiArt', currentRegion, includeOption);
-        previewText.value = previewTextValue;
-        setPreviewMode(false);
-      } else if (format === 'python') {
-        previewTextValue = exportPython(this.compositeBuffer, 'ascii_art', currentRegion, includeOption);
-        previewText.value = previewTextValue;
-        setPreviewMode(false);
-      } else if (format === 'svg') {
-        previewTextValue = exportSVG(this.compositeBuffer, currentRegion, includeOption);
-        previewBlob = new Blob([previewTextValue], { type: 'image/svg+xml' });
-        this.previewObjectUrl = URL.createObjectURL(previewBlob);
-        if (seq !== updateSeq) return;
-        previewImage.src = this.previewObjectUrl;
-        setPreviewMode(true);
-      } else if (format === 'png') {
-        previewBlob = await exportPNG(this.compositeBuffer, currentRegion, includeOption);
-        if (seq !== updateSeq) return;
-        this.previewObjectUrl = URL.createObjectURL(previewBlob);
-        previewImage.src = this.previewObjectUrl;
-        previewTextValue = '';
-        setPreviewMode(true);
-      } else {
-        previewTextValue = exportJSON(this.doc, currentRegion);
-        previewText.value = previewTextValue;
-        setPreviewMode(false);
-      }
+    /** Pointer position in picture pixels, plus how many picture pixels one screen pixel is */
+    const picPoint = (e: PointerEvent) => {
+      const rect = pic.getBoundingClientRect();
+      const scale = pic.width / Math.max(1, rect.width);
+      return { x: (e.clientX - rect.left) * scale, y: (e.clientY - rect.top) * (pic.height / Math.max(1, rect.height)), scale };
     };
-
-    const applyDrag = (evt: PointerEvent) => {
-      if (dragHandle === 'none' || !dragStartRegion || !dragStartCell) return;
-      const cell = getCellCoords(evt);
-      const dx = cell.x - dragStartCell.x;
-      const dy = cell.y - dragStartCell.y;
-
-      let next: ExportRegion = { ...dragStartRegion };
-      if (dragHandle === 'move') {
-        const maxDx = this.doc.width - 1 - dragStartRegion.x2;
-        const minDx = -dragStartRegion.x1;
-        const maxDy = this.doc.height - 1 - dragStartRegion.y2;
-        const minDy = -dragStartRegion.y1;
-        const clampedDx = Math.max(minDx, Math.min(maxDx, dx));
-        const clampedDy = Math.max(minDy, Math.min(maxDy, dy));
-        next = {
-          x1: dragStartRegion.x1 + clampedDx,
-          y1: dragStartRegion.y1 + clampedDy,
-          x2: dragStartRegion.x2 + clampedDx,
-          y2: dragStartRegion.y2 + clampedDy,
-        };
-      } else {
-        if (dragHandle.includes('w')) next.x1 = Math.min(dragStartRegion.x2, dragStartRegion.x1 + dx);
-        if (dragHandle.includes('e')) next.x2 = Math.max(dragStartRegion.x1, dragStartRegion.x2 + dx);
-        if (dragHandle.includes('n')) next.y1 = Math.min(dragStartRegion.y2, dragStartRegion.y1 + dy);
-        if (dragHandle.includes('s')) next.y2 = Math.max(dragStartRegion.y1, dragStartRegion.y2 + dy);
-        if (dragHandle === 'n' || dragHandle === 's') {
-          next.x1 = dragStartRegion.x1;
-          next.x2 = dragStartRegion.x2;
-        }
-        if (dragHandle === 'e' || dragHandle === 'w') {
-          next.y1 = dragStartRegion.y1;
-          next.y2 = dragStartRegion.y2;
-        }
-      }
-
-      currentRegion = normalizeRegion(next);
-      setInputsFromRegion(currentRegion);
-      void updatePreview();
+    const picCell = (e: PointerEvent) => {
+      const p = picPoint(e);
+      return {
+        x: Math.max(0, Math.min(this.doc.width - 1, Math.floor(p.x / PIC_W))),
+        y: Math.max(0, Math.min(this.doc.height - 1, Math.floor(p.y / PIC_H))),
+      };
     };
-
-    // Helper to update checkbox state per format
-    const updateColorCheckbox = (applyDefaults: boolean) => {
-      format = formatSelect.value as ExportFormat;
-      if (format === 'json') {
-        colorCheckbox.checked = true;
-        colorCheckbox.disabled = true;
-        colorLabel.textContent = 'Include color information (always included for JSON)';
-      } else if (format === 'svg' || format === 'png') {
-        if (applyDefaults) colorCheckbox.checked = true;
-        colorCheckbox.disabled = false;
-        colorLabel.textContent = 'Include cell backgrounds';
-      } else if (format === 'typescript' || format === 'python') {
-        if (applyDefaults) colorCheckbox.checked = false;
-        colorCheckbox.disabled = false;
-        colorLabel.textContent = 'Include color arrays';
-      } else {
-        if (applyDefaults) colorCheckbox.checked = false;
-        colorCheckbox.disabled = false;
-        colorLabel.textContent = 'Include ANSI color codes';
-      }
-      includeOption = colorCheckbox.checked;
+    const dragModeAt = (e: PointerEvent): DragMode => {
+      const { x, y, scale } = picPoint(e);
+      const grab = GRAB_PX * scale;
+      const l = region.x1 * PIC_W, r = (region.x2 + 1) * PIC_W;
+      const t = region.y1 * PIC_H, b = (region.y2 + 1) * PIC_H;
+      const nearL = Math.abs(x - l) <= grab, nearR = Math.abs(x - r) <= grab;
+      const nearT = Math.abs(y - t) <= grab, nearB = Math.abs(y - b) <= grab;
+      const inX = x > l - grab && x < r + grab, inY = y > t - grab && y < b + grab;
+      if (nearT && nearL) return 'nw';
+      if (nearT && nearR) return 'ne';
+      if (nearB && nearL) return 'sw';
+      if (nearB && nearR) return 'se';
+      if (nearT && inX) return 'n';
+      if (nearB && inX) return 's';
+      if (nearL && inY) return 'w';
+      if (nearR && inY) return 'e';
+      if (x > l && x < r && y > t && y < b) return 'move';
+      return 'new';
     };
+    const cursorFor = (m: DragMode) => ({
+      n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize',
+      ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize',
+      move: 'move', new: 'crosshair', none: 'default',
+    } as Record<DragMode, string>)[m];
 
-    // Wire events
-    formatSelect.addEventListener('change', () => {
-      updateColorCheckbox(true);
-      void updatePreview();
+    let drag: { mode: DragMode; start: { x: number; y: number }; from: ExportRegion } | null = null;
+
+    pic.addEventListener('pointerdown', (e) => {
+      const mode = dragModeAt(e);
+      const start = picCell(e);
+      drag = { mode, start, from: { ...region } };
+      if (mode === 'new') region = { x1: start.x, y1: start.y, x2: start.x, y2: start.y };
+      areaMode = 'custom';
+      pic.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      refreshArea();
     });
-    colorCheckbox.addEventListener('change', () => { void updatePreview(); });
-    for (const inp of Object.values(inputs)) {
-      inp.addEventListener('input', () => { void updatePreview(); });
-    }
-
-    sourceCanvas.addEventListener('pointerdown', (evt) => {
-      const handle = getHandleAtPointer(evt);
-      if (handle === 'none') return;
-      dragHandle = handle;
-      dragStartCell = getCellCoords(evt);
-      dragStartRegion = { ...currentRegion };
-      sourceCanvas.setPointerCapture(evt.pointerId);
-      evt.preventDefault();
-    });
-
-    sourceCanvas.addEventListener('pointermove', (evt) => {
-      if (dragHandle !== 'none') {
-        applyDrag(evt);
+    pic.addEventListener('pointermove', (e) => {
+      if (!drag) {
+        pic.style.cursor = cursorFor(dragModeAt(e));
         return;
       }
-      sourceCanvas.style.cursor = cursorForHandle(getHandleAtPointer(evt));
+      const c = picCell(e);
+      const f = drag.from;
+      const dx = c.x - drag.start.x, dy = c.y - drag.start.y;
+      let next = { ...f };
+      if (drag.mode === 'new') {
+        next = { x1: drag.start.x, y1: drag.start.y, x2: c.x, y2: c.y };
+      } else if (drag.mode === 'move') {
+        const mx = Math.max(-f.x1, Math.min(this.doc.width - 1 - f.x2, dx));
+        const my = Math.max(-f.y1, Math.min(this.doc.height - 1 - f.y2, dy));
+        next = { x1: f.x1 + mx, y1: f.y1 + my, x2: f.x2 + mx, y2: f.y2 + my };
+      } else {
+        if (drag.mode.includes('w')) next.x1 = f.x1 + dx;
+        if (drag.mode.includes('e')) next.x2 = f.x2 + dx;
+        if (drag.mode.includes('n')) next.y1 = f.y1 + dy;
+        if (drag.mode.includes('s')) next.y2 = f.y2 + dy;
+      }
+      region = normalize(next, this.doc.width, this.doc.height);
+      refreshArea();
     });
+    const endDrag = (e: PointerEvent) => {
+      if (!drag) return;
+      drag = null;
+      if (pic.hasPointerCapture(e.pointerId)) pic.releasePointerCapture(e.pointerId);
+      void renderOutput();
+    };
+    pic.addEventListener('pointerup', endDrag);
+    pic.addEventListener('pointercancel', endDrag);
 
-    const onPointerEnd = (evt: PointerEvent) => {
-      if (dragHandle === 'none') return;
-      applyDrag(evt);
-      dragHandle = 'none';
-      dragStartCell = null;
-      dragStartRegion = null;
-      sourceCanvas.style.cursor = cursorForHandle(getHandleAtPointer(evt));
-      if (sourceCanvas.hasPointerCapture(evt.pointerId)) {
-        sourceCanvas.releasePointerCapture(evt.pointerId);
+    // === Output ===
+
+    const ext = () => {
+      switch (settings.kind) {
+        case 'text': return settings.markdown ? 'md' : 'txt';
+        case 'ansi': return 'ans';
+        case 'image': return settings.imageFormat;
+        case 'code': return settings.codeLang === 'python' ? 'py' : 'ts';
+        case 'file': return 'json';
       }
     };
 
-    sourceCanvas.addEventListener('pointerup', onPointerEnd);
-    sourceCanvas.addEventListener('pointercancel', onPointerEnd);
+    const regionHasBackgrounds = () => {
+      const t = this.compositeBuffer.getTransparencyMap();
+      for (let y = region.y1; y <= region.y2; y++) {
+        for (let x = region.x1; x <= region.x2; x++) if (!t[y]?.[x]) return true;
+      }
+      return false;
+    };
 
-    copyBtn.addEventListener('click', () => {
-      if (copyBtn.disabled) return;
-      navigator.clipboard.writeText(previewTextValue).then(() => {
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = 'Copy to Clipboard'; }, 1500);
-      });
+    const showImage = async (blob: Blob, mySeq: number) => {
+      const url = URL.createObjectURL(blob);
+      this.objectUrls.push(url);
+      if (mySeq !== seq) return;
+      previewImage.src = url;
+      previewText.style.display = 'none';
+      previewImageWrap.style.display = '';
+    };
+    const showText = (text: string) => {
+      previewText.value = text;
+      previewText.style.display = '';
+      previewImageWrap.style.display = 'none';
+    };
+
+    const renderOutput = async () => {
+      const mySeq = ++seq;
+      const k = settings.kind;
+      outBlob = null;
+      outText = '';
+      previewWarn.textContent = '';
+      const w = region.x2 - region.x1 + 1;
+      const h = region.y2 - region.y1 + 1;
+
+      if (k === 'text') {
+        const text = exportVisibleText(this.compositeBuffer, region);
+        outText = settings.markdown ? '```\n' + text + '\n```' : text;
+        showText(outText);
+        const lines = text ? text.split('\n') : [];
+        const widest = Math.max(0, ...lines.map(l => [...l].length));
+        previewNote.textContent = lines.length
+          ? `${lines.length} line${lines.length === 1 ? '' : 's'}, up to ${widest} characters wide. Spaces at line ends are removed.`
+          : 'Nothing in this area.';
+        if (regionHasBackgrounds()) {
+          previewWarn.textContent = 'Background colors can’t go in plain text, so colored spaces come out blank. Choose Colored text or Image to keep them.';
+        }
+      } else if (k === 'ansi') {
+        outText = exportAnsiText(this.compositeBuffer, region);
+        // Color codes are unreadable, so show how it will look in a terminal
+        const blob = await exportPNG(this.compositeBuffer, region, true, '#000000');
+        await showImage(blob, mySeq);
+        previewNote.textContent = `How it looks in a terminal (black background). ${h} lines. Copy gives the text with color codes.`;
+      } else if (k === 'image') {
+        const fill = settings.transparent ? undefined : '#000000';
+        if (settings.imageFormat === 'svg') {
+          outText = exportSVG(this.compositeBuffer, region, true, fill);
+          outBlob = new Blob([outText], { type: 'image/svg+xml' });
+        } else {
+          outBlob = await exportPNG(this.compositeBuffer, region, true, fill);
+        }
+        await showImage(outBlob, mySeq);
+        previewNote.textContent = `${w * 10} × ${h * 16} pixels${settings.transparent ? ', transparent background' : ''}.`;
+      } else if (k === 'code') {
+        outText = settings.codeLang === 'python'
+          ? exportPython(this.compositeBuffer, 'ascii_art', region, settings.codeColors)
+          : exportTypeScript(this.compositeBuffer, 'asciiArt', region, settings.codeColors);
+        showText(outText);
+        previewNote.textContent = `${settings.codeLang === 'python' ? 'Python' : 'TypeScript'}, ${h} lines of art.`;
+      } else {
+        outText = exportJSON(this.doc);
+        showText(outText);
+        const layers = this.doc.layerManager.getLayers();
+        const boxes = layers.reduce((n, l) => n + l.shapes.length, 0);
+        previewNote.textContent = `Everything in this tab: ${layers.length} layer${layers.length === 1 ? '' : 's'}, ${boxes} box${boxes === 1 ? '' : 'es'}, ${this.doc.width} × ${this.doc.height} canvas. Open it again with File ▸ Open File.`;
+      }
+
+      // Buttons say exactly what they do
+      const label = ext().toUpperCase();
+      downloadBtn.textContent = `Download .${ext()}`;
+      if (k === 'image' && settings.imageFormat === 'png') copyBtn.textContent = 'Copy image';
+      else if (k === 'image') copyBtn.textContent = 'Copy SVG code';
+      else if (k === 'file') copyBtn.textContent = 'Copy file contents';
+      else if (k === 'code') copyBtn.textContent = 'Copy code';
+      else copyBtn.textContent = 'Copy text';
+      copyBtn.title = `Copy the ${label === 'ANS' ? 'text with color codes' : 'preview'} to the clipboard`;
+      copyBtn.disabled = !outText && !outBlob;
+    };
+
+    const refreshArea = () => {
+      renderAreaButtons();
+      drawPicture();
+      const w = region.x2 - region.x1 + 1;
+      const h = region.y2 - region.y1 + 1;
+      areaInfo.textContent = `${w} × ${h} characters. Drag on the picture to choose an area.`;
+    };
+
+    const refresh = () => {
+      saveSettings(settings);
+      renderKinds();
+      renderOptions();
+      areaSection.style.display = settings.kind === 'file' ? 'none' : '';
+      refreshArea();
+      void renderOutput();
+    };
+
+    // === Actions ===
+
+    copyBtn.addEventListener('click', async () => {
+      try {
+        if (settings.kind === 'image' && settings.imageFormat === 'png' && outBlob) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': outBlob })]);
+          showToast('Copied the image');
+        } else {
+          await navigator.clipboard.writeText(outText);
+          showToast(settings.kind === 'ansi' ? 'Copied text with color codes' : 'Copied');
+        }
+      } catch {
+        showToast('The browser blocked the clipboard. Use Download instead.');
+      }
     });
 
     downloadBtn.addEventListener('click', () => {
-      const extensions: Record<ExportFormat, string> = {
-        ansi: 'txt', typescript: 'ts', python: 'py', json: 'json', svg: 'svg', png: 'png',
-      };
-      const filename = `ascii-art.${extensions[format]}`;
-      const blob = previewBlob ?? new Blob([previewTextValue], {
-        type: format === 'svg' ? 'image/svg+xml' : 'text/plain',
-      });
+      const name = this.getName().replace(/[\\/:*?"<>|]+/g, '-').trim() || 'drawing';
+      const blob = outBlob ?? new Blob([outText], { type: 'text/plain' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = filename;
+      a.download = `${name}.${ext()}`;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
 
     cancelBtn.addEventListener('click', () => this.close());
-
-    this.overlay.addEventListener('click', (e) => {
-      if (e.target === this.overlay) this.close();
-    });
-
-    // Escape to close
-    const onKey = (e: KeyboardEvent) => {
+    this.overlay.addEventListener('click', (e) => { if (e.target === this.overlay) this.close(); });
+    this.onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
         this.close();
-        document.removeEventListener('keydown', onKey);
       }
     };
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', this.onKey, true);
 
-    updateColorCheckbox(true);
-    setInputsFromRegion(currentRegion);
-
-    // First render
-    void updatePreview();
+    refresh();
+    copyBtn.focus();
   }
 
   private close(): void {
-    this.clearPreviewObjectUrl();
-    if (this.overlay) {
-      this.overlay.remove();
-      this.overlay = null;
-    }
+    if (this.onKey) document.removeEventListener('keydown', this.onKey, true);
+    this.onKey = null;
+    for (const url of this.objectUrls) URL.revokeObjectURL(url);
+    this.objectUrls = [];
+    this.overlay?.remove();
+    this.overlay = null;
   }
+}
 
-  private clearPreviewObjectUrl(): void {
-    if (this.previewObjectUrl) {
-      URL.revokeObjectURL(this.previewObjectUrl);
-      this.previewObjectUrl = null;
-    }
+function el(tag: string, className: string, text?: string): HTMLElement {
+  const e = document.createElement(tag);
+  e.className = className;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function normalize(r: ExportRegion, width: number, height: number): ExportRegion {
+  const clampX = (v: number) => Math.max(0, Math.min(width - 1, v));
+  const clampY = (v: number) => Math.max(0, Math.min(height - 1, v));
+  return {
+    x1: clampX(Math.min(r.x1, r.x2)), x2: clampX(Math.max(r.x1, r.x2)),
+    y1: clampY(Math.min(r.y1, r.y2)), y2: clampY(Math.max(r.y1, r.y2)),
+  };
+}
+
+function loadSettings(): Settings {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null');
+    if (raw && KINDS.some(k => k.id === raw.kind)) return { ...DEFAULTS, ...raw };
+  } catch {
+    // fall through to defaults
   }
+  return { ...DEFAULTS };
+}
+
+function saveSettings(s: Settings): void {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
 }

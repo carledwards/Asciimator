@@ -1,8 +1,7 @@
-import { LayerCell, Position, Cell } from '../core/types';
+import { BoxShape, LayerCell, Position } from '../core/types';
 import { Document } from '../document/Document';
 import { CellChangeCommand, CellChange } from './Command';
 import { UndoRedoManager } from './UndoRedoManager';
-import { eventBus, Events } from '../core/EventBus';
 
 export interface ClipboardRegion {
   cells: LayerCell[][];
@@ -10,8 +9,22 @@ export interface ClipboardRegion {
   height: number;
 }
 
+export interface PastedArea {
+  start: Position;
+  end: Position;
+}
+
+/**
+ * Holds the in-app copy buffer (cells with colors) and applies pastes as
+ * undoable commands. Talking to the system clipboard is the job of
+ * ClipboardController, which uses the browser's copy/cut/paste events.
+ */
 export class Clipboard {
   private internalBuffer: ClipboardRegion | null = null;
+  /** The plain text we last put on the system clipboard, to recognise our own pastes. */
+  private lastCopiedText: string | null = null;
+  /** Set when a single box was copied: pasting makes a new box rather than characters. */
+  private box: BoxShape | null = null;
 
   constructor(private doc: Document, private undoManager: UndoRedoManager) {}
 
@@ -23,102 +36,100 @@ export class Clipboard {
     this.undoManager = undoManager;
   }
 
-  copy(startX: number, startY: number, endX: number, endY: number): void {
-    const x1 = Math.min(startX, endX);
-    const y1 = Math.min(startY, endY);
-    const x2 = Math.max(startX, endX);
-    const y2 = Math.max(startY, endY);
-    const w = x2 - x1 + 1;
-    const h = y2 - y1 + 1;
-
-    const layer = this.doc.layerManager.getActiveLayer();
-    if (!layer) return;
-
-    const cells: LayerCell[][] = [];
-    for (let y = 0; y < h; y++) {
-      const row: LayerCell[] = [];
-      for (let x = 0; x < w; x++) {
-        const cell = layer.getCell(x1 + x, y1 + y);
-        row.push(cell ? { ...cell, attributes: { ...cell.attributes } } : null);
-      }
-      cells.push(row);
-    }
-
-    this.internalBuffer = { cells, width: w, height: h };
-
-    // Also copy as plain text to system clipboard
-    const text = cells.map(row =>
-      row.map(c => c?.char ?? ' ').join('')
-    ).join('\n');
-    navigator.clipboard.writeText(text).catch(() => {});
+  /** Remember copied cells (with colors) plus the text we put on the system clipboard. */
+  copy(cells: LayerCell[][], systemText: string, box?: BoxShape): void {
+    const height = cells.length;
+    const width = cells[0]?.length ?? 0;
+    this.internalBuffer = { cells, width, height };
+    this.lastCopiedText = systemText;
+    this.box = box ? { ...box } : null;
   }
 
-  paste(targetX: number, targetY: number): void {
-    if (!this.internalBuffer) return;
-    const layer = this.doc.layerManager.getActiveLayer();
-    if (!layer || this.doc.layerManager.isLayerEffectivelyLocked(layer)) return;
-
-    const changes: CellChange[] = [];
-    for (let y = 0; y < this.internalBuffer.height; y++) {
-      for (let x = 0; x < this.internalBuffer.width; x++) {
-        const cell = this.internalBuffer.cells[y][x];
-        if (cell) {
-          const tx = targetX + x;
-          const ty = targetY + y;
-          if (tx < this.doc.width && ty < this.doc.height) {
-            const oldCell = layer.getCell(tx, ty);
-            changes.push({
-              x: tx, y: ty,
-              oldCell: oldCell ? { ...oldCell, attributes: { ...oldCell.attributes } } : null,
-              newCell: { ...cell, attributes: { ...cell.attributes } },
-            });
-          }
-        }
-      }
-    }
-
-    if (changes.length > 0) {
-      const cmd = new CellChangeCommand(this.doc, layer.id, changes, 'Paste');
-      cmd.execute();
-      this.undoManager.execute(cmd);
-    }
+  /** The copied box, if the last copy was a single box. */
+  getBox(): BoxShape | null {
+    return this.box ? { ...this.box } : null;
   }
 
-  async pasteFromSystem(targetX: number, targetY: number): Promise<void> {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (!text) return;
-      const layer = this.doc.layerManager.getActiveLayer();
-      if (!layer || this.doc.layerManager.isLayerEffectivelyLocked(layer)) return;
+  /** True if this text is what we last copied, so the richer in-app cells can be pasted instead. */
+  isOwnText(text: string): boolean {
+    return this.internalBuffer !== null && this.lastCopiedText !== null
+      && normalizeText(text) === normalizeText(this.lastCopiedText);
+  }
 
-      const lines = text.split('\n');
-      const changes: CellChange[] = [];
-      for (let y = 0; y < lines.length; y++) {
-        for (let x = 0; x < lines[y].length; x++) {
-          const tx = targetX + x;
-          const ty = targetY + y;
-          if (tx < this.doc.width && ty < this.doc.height) {
-            const oldCell = layer.getCell(tx, ty);
-            changes.push({
-              x: tx, y: ty,
-              oldCell: oldCell ? { ...oldCell, attributes: { ...oldCell.attributes } } : null,
-              newCell: { char: lines[y][x], attributes: { foreground: 15, background: 0 } },
-            });
-          }
-        }
-      }
+  /** Paste the in-app buffer (keeps colors). */
+  paste(targetX: number, targetY: number): PastedArea | null {
+    if (!this.internalBuffer) return null;
+    const { cells, width, height } = this.internalBuffer;
+    return this.apply(targetX, targetY, width, height, (x, y) => cells[y][x], 'Paste');
+  }
 
-      if (changes.length > 0) {
-        const cmd = new CellChangeCommand(this.doc, layer.id, changes, 'Paste from clipboard');
-        cmd.execute();
-        this.undoManager.execute(cmd);
-      }
-    } catch {
-      // Clipboard API may not be available
-    }
+  /** Paste plain text using the given colors. Spaces are left transparent. */
+  pasteText(text: string, targetX: number, targetY: number, foreground: number, background: number): PastedArea | null {
+    const lines = normalizeText(text).split('\n');
+    while (lines.length > 1 && lines[lines.length - 1].trim() === '') lines.pop();
+    const width = Math.max(1, ...lines.map(l => [...l].length));
+    const rows = lines.map(l => [...l]);
+    return this.apply(targetX, targetY, width, rows.length, (x, y) => {
+      const ch = rows[y][x];
+      if (!ch || ch === ' ') return null;
+      return { char: ch, attributes: { foreground, background } };
+    }, 'Paste text');
   }
 
   hasContent(): boolean {
     return this.internalBuffer !== null;
   }
+
+  private apply(
+    targetX: number,
+    targetY: number,
+    width: number,
+    height: number,
+    cellAt: (x: number, y: number) => LayerCell,
+    description: string,
+  ): PastedArea | null {
+    const layer = this.doc.layerManager.getActiveLayer();
+    if (!layer || this.doc.layerManager.isLayerEffectivelyLocked(layer)) return null;
+
+    const changes: CellChange[] = [];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const cell = cellAt(x, y);
+        if (!cell) continue;
+        const tx = targetX + x;
+        const ty = targetY + y;
+        if (tx < 0 || ty < 0 || tx >= this.doc.width || ty >= this.doc.height) continue;
+        const oldCell = layer.getCell(tx, ty);
+        changes.push({
+          x: tx, y: ty,
+          oldCell: oldCell ? { ...oldCell, attributes: { ...oldCell.attributes } } : null,
+          newCell: { ...cell, attributes: { ...cell.attributes } },
+        });
+      }
+    }
+
+    if (changes.length === 0) return null;
+    const cmd = new CellChangeCommand(this.doc, layer.id, changes, description);
+    cmd.execute();
+    this.undoManager.execute(cmd);
+
+    return {
+      start: { x: targetX, y: targetY },
+      end: {
+        x: Math.min(this.doc.width - 1, targetX + width - 1),
+        y: Math.min(this.doc.height - 1, targetY + height - 1),
+      },
+    };
+  }
+}
+
+/** Windows line endings → \n, tabs → 4 spaces, drop other control characters. */
+function normalizeText(text: string): string {
+  return text
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '') // ANSI color codes
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '    ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
 }

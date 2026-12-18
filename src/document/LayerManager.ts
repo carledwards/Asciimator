@@ -192,6 +192,7 @@ export class LayerManager {
         if (cell) lower.setCell(x, y, cell);
       }
     }
+    lower.shapes.push(...upper.shapes);
     this.layers.splice(idx, 1);
     this.syncGroupOrdersFromMembers();
     this.activeLayerId = lower.id;

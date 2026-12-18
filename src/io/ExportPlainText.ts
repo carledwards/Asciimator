@@ -61,3 +61,88 @@ export function exportPlainText(
   }
   return lines.join('\n');
 }
+
+/**
+ * The characters you see, for copying: no color codes, no █ substitution,
+ * trailing spaces and trailing blank lines removed. With no region, the
+ * result is cropped to the drawn content.
+ */
+export function exportVisibleText(buffer: CompositeBuffer, region?: ExportRegion): string {
+  const cells = buffer.flatten();
+  const h = cells.length;
+  const w = cells[0]?.length ?? 0;
+  const blank = (x: number, y: number) => {
+    const ch = cells[y]?.[x]?.char;
+    return !ch || ch === ' ';
+  };
+
+  const r = region ?? contentBounds(buffer);
+  if (!r) return '';
+
+  const lines: string[] = [];
+  for (let y = Math.max(0, r.y1); y <= Math.min(h - 1, r.y2); y++) {
+    let line = '';
+    for (let x = Math.max(0, r.x1); x <= Math.min(w - 1, r.x2); x++) {
+      line += blank(x, y) ? ' ' : cells[y][x].char;
+    }
+    lines.push(line.replace(/ +$/, ''));
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.join('\n');
+}
+
+/** Bounding box of drawn (non-blank) characters, or null if the canvas is empty. */
+export function contentBounds(buffer: CompositeBuffer): ExportRegion | null {
+  const cells = buffer.flatten();
+  let x1 = Infinity, y1 = Infinity, x2 = -1, y2 = -1;
+  cells.forEach((row, y) => row.forEach((cell, x) => {
+    if (!cell.char || cell.char === ' ') return;
+    x1 = Math.min(x1, x); x2 = Math.max(x2, x);
+    y1 = Math.min(y1, y); y2 = Math.max(y2, y);
+  }));
+  return x2 < 0 ? null : { x1, y1, x2, y2 };
+}
+
+/**
+ * Text with ANSI color codes, for terminals. Codes are only written when the
+ * color changes; empty and transparent cells use the terminal's own colors,
+ * and trailing blank cells are dropped.
+ */
+export function exportAnsiText(buffer: CompositeBuffer, region: ExportRegion): string {
+  const cells = buffer.flatten();
+  const transparent = buffer.getTransparencyMap();
+  const lines: string[] = [];
+  for (let y = region.y1; y <= region.y2; y++) {
+    const row = cells[y];
+    if (!row) continue;
+    // Last cell on this line that shows anything (a character or a background color)
+    let last = region.x1 - 1;
+    for (let x = region.x1; x <= region.x2; x++) {
+      const c = row[x];
+      if (c && ((c.char && c.char !== ' ') || !transparent[y]?.[x])) last = x;
+    }
+    let line = '';
+    let current = '';
+    for (let x = region.x1; x <= last; x++) {
+      const c = row[x];
+      const hasBg = !transparent[y]?.[x];
+      // A blank cell with no background looks the same in any color: don't switch codes for it
+      if (!hasBg && (!c.char || c.char === ' ') && current.endsWith(';49m')) {
+        line += ' ';
+        continue;
+      }
+      const fg = dosToAnsiFg(c.attributes.foreground);
+      const bg = hasBg ? dosToAnsiBg(c.attributes.background) : 49;
+      const code = `\x1b[${fg};${bg}m`;
+      if (code !== current) {
+        line += code;
+        current = code;
+      }
+      line += c.char || ' ';
+    }
+    if (current) line += '\x1b[0m';
+    lines.push(line);
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.join('\n');
+}

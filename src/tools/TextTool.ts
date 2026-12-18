@@ -13,8 +13,13 @@ export class TextTool implements Tool {
   private background = 0;
   private undoManager!: UndoRedoManager;
   private pendingChanges: CellChange[] = [];
+  /** Where the mouse is over the canvas, so typing without clicking starts there */
+  private hover: Position | null = null;
+  private hintShown = false;
 
   constructor(private doc: Document) {
+    eventBus.on<Position>(Events.CURSOR_MOVED, (p) => { this.hover = p; });
+    eventBus.on(Events.CURSOR_HIDDEN, () => { this.hover = null; });
     eventBus.on(Events.COLOR_CHANGED, (data: unknown) => {
       const d = data as { foreground?: number; background?: number };
       if (d.foreground !== undefined) this.foreground = d.foreground;
@@ -38,6 +43,7 @@ export class TextTool implements Tool {
   isActive(): boolean { return this.typing; }
 
   onMouseDown(pos: Position, _modifiers: InputModifiers): void {
+    this.hintShown = false;
     // Commit previous text entry
     this.commitPending();
     this.cursorPos = pos;
@@ -51,8 +57,17 @@ export class TextTool implements Tool {
   onMouseMove(_pos: Position): void {}
 
   onKeyDown(key: string, modifiers: InputModifiers): void {
-    if (!this.typing || !this.cursorPos) return;
     if (modifiers.ctrl || modifiers.meta || modifiers.alt) return;
+    if (!this.typing && key.length === 1) {
+      // Typing before clicking: start at the mouse, or explain how to start
+      if (!this.hover) {
+        if (!this.hintShown) eventBus.emit(Events.SHAPE_HINT, 'Click on the canvas where the text should go, then type.');
+        this.hintShown = true;
+        return;
+      }
+      this.onMouseDown(this.hover, modifiers);
+    }
+    if (!this.typing || !this.cursorPos) return;
 
     if (key === 'Escape') {
       this.commitPending();
@@ -83,7 +98,9 @@ export class TextTool implements Tool {
     }
   }
 
-  onActivate(): void {}
+  onActivate(): void {
+    this.hintShown = false;
+  }
   onDeactivate(): void {
     this.commitPending();
     this.typing = false;

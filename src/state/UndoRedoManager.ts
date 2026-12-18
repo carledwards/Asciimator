@@ -4,7 +4,7 @@ import { eventBus, Events } from '../core/EventBus';
 export class UndoRedoManager {
   private undoStack: Command[] = [];
   private redoStack: Command[] = [];
-  private maxHistory = 10;
+  private maxHistory = 200;
 
   constructor() {
     eventBus.on(Events.UNDO, () => this.undo());

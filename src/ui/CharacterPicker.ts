@@ -23,11 +23,20 @@ const CHAR_GROUPS = [
   },
 ];
 
+/** Tools that draw with the selected character. */
+const CHAR_TOOLS = new Set(['pencil', 'line', 'rectangle', 'circle', 'fill']);
+
 export class CharacterPicker {
   private element: HTMLElement;
   private selectedChar = '█';
+  private activeTool = 'pencil';
+  /** The drawing tool to return to when a character is picked from the eraser etc. */
+  private lastCharTool = 'pencil';
+  /** A box is selected (Selection tool): picking a character changes it instead of switching tools */
+  private boxSelected = false;
 
-  constructor(private container: HTMLElement) {
+  /** selectTool: switches the active tool (used for Empty → eraser, and back again). */
+  constructor(private container: HTMLElement, private selectTool?: (name: string) => void) {
     this.element = document.createElement('div');
     this.element.className = 'char-picker';
     container.appendChild(this.element);
@@ -40,9 +49,15 @@ export class CharacterPicker {
     });
     this.render();
 
+    eventBus.on(Events.SHAPE_SELECTED, (shape: unknown) => {
+      this.boxSelected = !!shape;
+    });
     eventBus.on(Events.TOOL_CHANGED, (name: unknown) => {
       const tool = name as string;
-      this.element.style.display = (tool === 'smartline' || tool === 'smartbox') ? 'none' : '';
+      const wasOrIsEraser = tool === 'eraser' || this.activeTool === 'eraser';
+      this.activeTool = tool;
+      if (CHAR_TOOLS.has(tool)) this.lastCharTool = tool;
+      if (wasOrIsEraser) this.render();
     });
   }
 
@@ -57,28 +72,36 @@ export class CharacterPicker {
     // Current char display
     const current = document.createElement('div');
     current.className = 'current-char';
-    current.textContent = this.selectedChar === ' ' ? 'Current: Space (erase)' : `Current: ${this.selectedChar}`;
+    current.textContent = this.activeTool === 'eraser'
+      ? 'Current: Empty'
+      : this.selectedChar === ' '
+        ? 'Current: Space'
+        : `Current: ${this.selectedChar}`;
     this.element.appendChild(current);
 
-    // Space character button
-    const spaceLabel = document.createElement('div');
-    spaceLabel.className = 'char-group-label';
-    spaceLabel.textContent = 'Space (erase)';
-    this.element.appendChild(spaceLabel);
+    // "Empty" (eraser) vs "Space" (a real character that paints its background)
+    const blankLabel = document.createElement('div');
+    blankLabel.className = 'char-group-label';
+    blankLabel.textContent = 'Empty & space';
+    this.element.appendChild(blankLabel);
 
-    const spaceRow = document.createElement('div');
-    spaceRow.className = 'char-grid';
-    const spaceCell = document.createElement('div');
-    spaceCell.className = `char-cell char-cell-space ${this.selectedChar === ' ' ? 'selected' : ''}`;
-    spaceCell.textContent = '␣';
-    spaceCell.title = 'Space (erase) (U+0020)';
-    spaceCell.addEventListener('click', () => {
-      this.selectedChar = ' ';
-      eventBus.emit(Events.CHAR_CHANGED, ' ');
-      this.render();
-    });
-    spaceRow.appendChild(spaceCell);
-    this.element.appendChild(spaceRow);
+    const blankRow = document.createElement('div');
+    blankRow.className = 'char-blank-row';
+
+    const emptyBtn = document.createElement('button');
+    emptyBtn.className = `char-blank-btn char-blank-empty ${this.activeTool === 'eraser' ? 'selected' : ''}`;
+    emptyBtn.innerHTML = '<span class="char-blank-swatch"></span>Empty';
+    emptyBtn.title = 'Empty: removes the cell so lower layers show through (Eraser tool, E)';
+    emptyBtn.addEventListener('click', () => this.selectTool?.('eraser'));
+    blankRow.appendChild(emptyBtn);
+
+    const spaceBtn = document.createElement('button');
+    spaceBtn.className = `char-blank-btn ${this.activeTool !== 'eraser' && this.selectedChar === ' ' ? 'selected' : ''}`;
+    spaceBtn.innerHTML = '<span class="char-blank-swatch char-blank-space">␣</span>Space';
+    spaceBtn.title = 'Space (U+0020): a blank character painted with the BG color. With BG transparent it hides the character below.';
+    spaceBtn.addEventListener('click', () => this.pickChar(' '));
+    blankRow.appendChild(spaceBtn);
+    this.element.appendChild(blankRow);
 
     for (const group of CHAR_GROUPS) {
       const label = document.createElement('div');
@@ -93,15 +116,20 @@ export class CharacterPicker {
         cell.className = `char-cell ${ch === this.selectedChar ? 'selected' : ''}`;
         cell.textContent = ch;
         cell.title = `${ch} (U+${ch.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase()})`;
-        cell.addEventListener('click', () => {
-          this.selectedChar = ch;
-          eventBus.emit(Events.CHAR_CHANGED, ch);
-          this.render();
-        });
+        cell.addEventListener('click', () => this.pickChar(ch));
         grid.appendChild(cell);
       }
       this.element.appendChild(grid);
     }
+  }
+
+  /** Choose a character; if a non-drawing tool (e.g. the eraser) is active, go back to drawing. */
+  private pickChar(ch: string): void {
+    this.selectedChar = ch;
+    eventBus.emit(Events.CHAR_CHANGED, ch);
+    const editingBox = this.activeTool === 'selection' && this.boxSelected;
+    if (!CHAR_TOOLS.has(this.activeTool) && !editingBox) this.selectTool?.(this.lastCharTool);
+    this.render();
   }
 
   getSelectedChar(): string { return this.selectedChar; }

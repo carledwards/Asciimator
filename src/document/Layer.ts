@@ -1,6 +1,20 @@
-import { LayerCell, LayerData, Cell } from '../core/types';
+import { LayerCell, LayerData, Cell, BoxShape } from '../core/types';
 
 let nextId = 1;
+
+/** Fill in fields that boxes saved by earlier versions don't have. */
+function normalizeShape(raw: BoxShape): BoxShape {
+  const fill = raw.fill as BoxShape['fill'] | boolean | undefined;
+  return {
+    ...raw,
+    char: raw.char ?? '█',
+    fill: fill === true ? 'blank' : fill === false || fill === undefined ? 'none' : fill,
+  };
+}
+
+export function newShapeId(): string {
+  return `box_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
 
 export class Layer {
   readonly id: string;
@@ -9,6 +23,8 @@ export class Layer {
   locked: boolean;
   groupId: string | null;
   cells: LayerCell[][];
+  /** Box objects, bottom to top, drawn above this layer's cells */
+  shapes: BoxShape[] = [];
   private width: number;
   private height: number;
 
@@ -47,6 +63,7 @@ export class Layer {
   clear(): void {
     if (this.locked) return;
     this.cells = this.createEmptyGrid(this.width, this.height);
+    this.shapes = [];
   }
 
   resize(newWidth: number, newHeight: number): void {
@@ -75,17 +92,22 @@ export class Layer {
       cells: this.cells.map(row => row.map(cell => cell ? { ...cell, attributes: { ...cell.attributes } } : null)),
     };
     if (this.groupId) data.groupId = this.groupId;
+    if (this.shapes.length > 0) data.shapes = this.shapes.map(sh => ({ ...sh }));
     return data;
   }
 
   static fromData(data: LayerData): Layer {
     const layer = new Layer(data.cells[0]?.length ?? 80, data.cells.length);
     (layer as { id: string }).id = data.id;
+    // Keep future ids unique when loading saved layers (ids look like "layer_12")
+    const n = Number(/^layer_(\d+)$/.exec(data.id)?.[1]);
+    if (n >= nextId) nextId = n + 1;
     layer.name = data.name;
     layer.visible = data.visible;
     layer.locked = data.locked;
     layer.groupId = data.groupId ?? null;
     layer.cells = data.cells.map(row => row.map(cell => cell ? { ...cell, attributes: { ...cell.attributes } } : null));
+    layer.shapes = (data.shapes ?? []).map(normalizeShape);
     return layer;
   }
 
@@ -94,6 +116,7 @@ export class Layer {
     layer.visible = this.visible;
     layer.locked = this.locked;
     layer.groupId = this.groupId;
+    layer.shapes = this.shapes.map(sh => ({ ...sh, id: newShapeId() }));
     layer.cells = this.cells.map(row => row.map(cell => cell ? { ...cell, attributes: { ...cell.attributes } } : null));
     return layer;
   }

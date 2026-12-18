@@ -39,6 +39,8 @@ export class LayerGroup {
       kind: data.kind ?? 'layer',
     });
     (group as { id: string }).id = data.id;
+    const n = Number(/^group_(\d+)$/.exec(data.id)?.[1]);
+    if (n >= nextGroupId) nextGroupId = n + 1;
     group.visible = data.visible;
     group.locked = data.locked;
     group.collapsed = data.collapsed;

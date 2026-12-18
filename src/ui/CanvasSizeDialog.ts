@@ -1,3 +1,4 @@
+import { showToast } from './Toast';
 export interface CanvasSizeResult {
   width: number;
   height: number;
@@ -108,7 +109,7 @@ export class CanvasSizeDialog {
       const newWidth = Math.floor(Number(widthInput.value));
       const newHeight = Math.floor(Number(heightInput.value));
       if (!Number.isFinite(newWidth) || !Number.isFinite(newHeight) || newWidth < 1 || newHeight < 1) {
-        alert('Width and height must be whole numbers >= 1.');
+        showToast('Width and height must be whole numbers, 1 or more.');
         return;
       }
       this.close();

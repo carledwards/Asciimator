@@ -14,6 +14,12 @@ export class Document {
     this.layerManager.init();
   }
 
+  static fromData(data: DocumentData): Document {
+    const doc = new Document(data.width, data.height);
+    doc.layerManager.loadLayers(data.layers, data.activeLayerId, data.groups);
+    return doc;
+  }
+
   getCell(layerId: string, x: number, y: number): LayerCell {
     return this.layerManager.getLayerById(layerId)?.getCell(x, y) ?? null;
   }

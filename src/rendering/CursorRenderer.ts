@@ -11,6 +11,7 @@ export class CursorRenderer {
   private autoHideTimer: number | null = null;
   private currentChar = '█';
   private activeTool = '';
+  private border = 'single';
 
   constructor(
     private compositeBuffer: CompositeBuffer,
@@ -35,6 +36,9 @@ export class CursorRenderer {
     });
     eventBus.on(Events.TOOL_CHANGED, (name: unknown) => {
       this.activeTool = name as string;
+    });
+    eventBus.on(Events.BOX_STYLE_CHANGED, (style: unknown) => {
+      this.border = style as string;
     });
   }
 
@@ -89,7 +93,8 @@ export class CursorRenderer {
       return;
     }
     const cell = this.compositeBuffer.getCell(this.position.x, this.position.y);
-    const isSmartTool = this.activeTool === 'smartline' || this.activeTool === 'smartbox';
+    // Line/Rectangle with a box-line border don't paint the selected character
+    const isSmartTool = (this.activeTool === 'line' || this.activeTool === 'rectangle') && this.border !== 'char';
     const displayChar = isSmartTool ? ' ' : this.currentChar;
     const inverted = this.getInvertedAttributes(cell.attributes);
     this.canvasRenderer.setCursor(this.position, displayChar, inverted);

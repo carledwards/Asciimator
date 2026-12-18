@@ -1,3 +1,4 @@
+import { EmptyCanvasHint } from './EmptyCanvasHint';
 import { Document } from '../document/Document';
 import { CompositeBuffer } from '../rendering/CompositeBuffer';
 import { CanvasRenderer } from '../rendering/CanvasRenderer';
@@ -83,6 +84,8 @@ export class UIManager {
     canvasContainer.id = 'canvas-container';
     centerPanel.appendChild(canvasContainer);
     canvasContainer.appendChild(this.canvasRenderer.getCanvas());
+    this.canvasRenderer.attachViewport(canvasContainer);
+    new EmptyCanvasHint(canvasContainer, this.compositeBuffer);
 
     // Terminal panel
     this.terminalPanel = new TerminalPanel(centerPanel);
@@ -92,14 +95,15 @@ export class UIManager {
     rightPanel.id = 'right-panel';
     mainArea.appendChild(rightPanel);
     this.colorPicker = new ColorPicker(rightPanel);
-    this.charPicker = new CharacterPicker(rightPanel);
+    // Line/Rectangle settings sit above the long character list so they're always in view
     this.boxStylePicker = new BoxStylePicker(rightPanel);
+    this.charPicker = new CharacterPicker(rightPanel, (name) => this.toolManager.setActiveTool(name));
 
     // Status bar
     const statusBarContainer = document.createElement('div');
     statusBarContainer.id = 'status-bar-container';
     this.appElement.appendChild(statusBarContainer);
-    this.statusBar = new StatusBar(statusBarContainer);
+    this.statusBar = new StatusBar(statusBarContainer, this.compositeBuffer);
   }
 
   getLayerPanel(): LayerPanel {

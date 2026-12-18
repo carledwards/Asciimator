@@ -52,4 +52,30 @@ export const Events = {
   TOOL_DRAG_INFO: 'tool:dragInfo',
   CONSOLE_TOGGLED: 'console:toggled',
   CANVAS_BACKDROP_CHANGED: 'canvasBackdrop:changed',
+  /** Menu request: 'copy' | 'cut' | 'paste' | 'selectAll' */
+  CLIPBOARD_COMMAND: 'clipboard:command',
+  /** Request a zoom step: +1 in, -1 out */
+  ZOOM_STEP: 'zoom:step',
+  /** Request fit-to-window zoom */
+  ZOOM_FIT: 'zoom:fit',
+  /** Emitted by the renderer after zoom changes, with the actual zoom factor */
+  ZOOM_APPLIED: 'zoom:applied',
+  /** A layer's box objects changed (payload: layer id) */
+  SHAPES_CHANGED: 'shapes:changed',
+  /** Box tool selection changed (payload: BoxShape | null) */
+  SHAPE_SELECTED: 'shape:selected',
+  /** Box panel edits the selected box (payload: Partial<BoxShape>) */
+  SHAPE_UPDATE: 'shape:update',
+  /** Box panel action on the selected box: 'front' | 'back' | 'delete' */
+  SHAPE_ACTION: 'shape:action',
+  /** Layers panel asks to select a box: { layerId, shapeId } */
+  SHAPE_SELECT_REQUEST: 'shape:selectRequest',
+  /** A short tip to show the user about boxes (string) */
+  SHAPE_HINT: 'shape:hint',
+  /** Open the Draw with AI dialog */
+  AI_DIALOG_OPEN: 'ai:dialog-open',
+  /** Build an AI reply into a new tab: { text, name?, done?(ok) } */
+  AI_DRAWING: 'ai:drawing',
+  /** Convert shapes to characters: { layerId, shapeIds }, or null for whatever is selected */
+  SHAPES_FLATTEN: 'shapes:flatten',
 } as const;
